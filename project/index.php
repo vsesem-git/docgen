@@ -17,6 +17,7 @@ const MAX_ROWS_PER_RUN = 300;
 
 require __DIR__ . '/features.php';
 require __DIR__ . '/table_features.php';
+require __DIR__ . '/mailing_tasks.php';
 
 function sendJson(array $payload, int $status = 200): never
 {
@@ -25,72 +26,6 @@ function sendJson(array $payload, int $status = 200): never
     header('Cache-Control: no-store');
     echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
     exit;
-}
-
-function loadJsonFile(string $path, array $fallback = []): array
-{
-    if (!is_file($path)) {
-        return $fallback;
-    }
-    $decoded = json_decode((string) file_get_contents($path), true);
-    return is_array($decoded) ? $decoded : $fallback;
-}
-
-function loadDataset(): array
-{
-    // A restored database lives in private storage and takes precedence over
-    // the read-only book shipped with the application.
-    $source = is_file(DOCGEN_DATA_OVERRIDE_FILE) ? DOCGEN_DATA_OVERRIDE_FILE : DATA_FILE;
-    return docgenMergeUserTableData(loadJsonFile($source, ['origin' => '', 'sheets' => [], 'records' => []]));
-}
-
-function loadDemoOverrides(): array
-{
-    $source = is_file(DOCGEN_DEMO_OVERRIDES_FILE) ? DOCGEN_DEMO_OVERRIDES_FILE : DEMO_OVERRIDES_FILE;
-    return loadJsonFile($source, []);
-}
-
-function loadRecordEdits(): array
-{
-    return loadJsonFile(RECORD_EDITS_FILE, []);
-}
-
-function baseFields(array $record): array
-{
-    static $manualValues = null;
-    static $savedEdits = null;
-    static $customColumns = null;
-    if ($manualValues === null) {
-        $manualValues = loadDemoOverrides();
-    }
-    if ($savedEdits === null) {
-        $savedEdits = loadRecordEdits();
-    }
-    $fields = recordFields($record);
-    $id = (string) ($record['id'] ?? '');
-    $manual = $manualValues[$id] ?? [];
-    if (is_array($manual)) {
-        foreach ($manual as $name => $value) {
-            if (!array_key_exists($name, $fields)) {
-                $fields[$name] = $value;
-            }
-        }
-    }
-    $edits = $savedEdits[$id] ?? [];
-    if (is_array($edits)) {
-        foreach ($edits as $name => $value) {
-            $fields[$name] = $value;
-        }
-    }
-    if ($customColumns === null) {
-        $customColumns = docgenTableData()['columns'];
-    }
-    foreach ($customColumns as $column) {
-        if (!array_key_exists($column, $fields)) {
-            $fields[$column] = '';
-        }
-    }
-    return $fields;
 }
 
 function preserveWordCase(string $original, string $inflected): string
@@ -431,87 +366,11 @@ function streamStoredDownload(): never
     exit;
 }
 
-function isUuidLike(string $value): bool
-{
-    return (bool) preg_match('/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i', trim($value));
-}
-
 /**
  * Scan Word text paragraphs only (not XML attributes), so GUIDs in image metadata
  * are not mistaken for template variables. Both FillDocuments {field} and PHPWord
  * ${field} forms are recognized.
  */
-function scanDocxVariables(string $path): array
-{
-    $zip = new ZipArchive();
-    $opened = $zip->open($path);
-    if ($opened !== true || $zip->locateName('word/document.xml') === false) {
-        if ($opened === true) {
-            $zip->close();
-        }
-        throw new RuntimeException('Файл не похож на корректный DOCX-шаблон.');
-    }
-
-    $variables = [];
-    $hasLegacy = false;
-    $hasPhpWord = false;
-    $wordNs = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
-
-    for ($i = 0; $i < $zip->numFiles; $i++) {
-        $name = $zip->getNameIndex($i);
-        if (!is_string($name) || !preg_match('#^word/(document|header\d+|footer\d+|footnotes|endnotes)\.xml$#', $name)) {
-            continue;
-        }
-        $xml = $zip->getFromName($name);
-        if (!is_string($xml) || $xml === '') {
-            continue;
-        }
-        $dom = new DOMDocument();
-        $dom->preserveWhiteSpace = true;
-        $dom->formatOutput = false;
-        if (!@$dom->loadXML($xml, LIBXML_NONET | LIBXML_NOWARNING | LIBXML_NOERROR)) {
-            continue;
-        }
-        $xpath = new DOMXPath($dom);
-        $xpath->registerNamespace('w', $wordNs);
-        foreach ($xpath->query('//w:p') as $paragraph) {
-            $text = '';
-            foreach ($xpath->query('.//w:t', $paragraph) as $textNode) {
-                $text .= $textNode->textContent;
-            }
-            if ($text === '') {
-                continue;
-            }
-            if (preg_match_all('/\$\{([^{}]+)\}/u', $text, $matches)) {
-                $hasPhpWord = true;
-                foreach ($matches[1] as $variable) {
-                    $variable = trim($variable);
-                    if ($variable !== '' && !isUuidLike($variable)) {
-                        $variables[$variable] = true;
-                    }
-                }
-            }
-            if (preg_match_all('/(?<!\$)\{([^{}]+)\}/u', $text, $matches)) {
-                foreach ($matches[1] as $variable) {
-                    $variable = trim($variable);
-                    if ($variable !== '' && !isUuidLike($variable)) {
-                        $hasLegacy = true;
-                        $variables[$variable] = true;
-                    }
-                }
-            }
-        }
-    }
-    $zip->close();
-
-    $names = array_keys($variables);
-    return [
-        'fields' => $names,
-        'syntax' => $hasLegacy && $hasPhpWord ? 'mixed' : ($hasLegacy ? 'filldocuments' : ($hasPhpWord ? 'phpword' : 'none')),
-        'syntaxLabel' => $hasLegacy && $hasPhpWord ? 'Смешанный формат' : ($hasLegacy ? 'FillDocuments {поле}' : ($hasPhpWord ? 'PHPWord ${поле}' : 'переменные не найдены')),
-    ];
-}
-
 function validateDocxPath(string $path): void
 {
     if (!is_file($path) || filesize($path) > MAX_TEMPLATE_BYTES) {
@@ -566,12 +425,6 @@ function templateFromRequest(): array
     throw new RuntimeException('Загрузите DOCX-шаблон или выберите пример.');
 }
 
-function recordFields(array $record): array
-{
-    $fields = $record['fields'] ?? [];
-    return is_array($fields) ? $fields : [];
-}
-
 function buildFieldAnalysis(array $templateInfo, array $records, string $sourceKey = ''): array
 {
     $sourceRecords = array_values(array_filter($records, static function ($record) use ($sourceKey) {
@@ -592,28 +445,6 @@ function buildFieldAnalysis(array $templateInfo, array $records, string $sourceK
         ];
     }
     return $fields;
-}
-
-function cleanupTree(string $path): void
-{
-    if (!is_dir($path)) {
-        if (is_file($path)) {
-            @unlink($path);
-        }
-        return;
-    }
-    foreach (scandir($path) ?: [] as $entry) {
-        if ($entry === '.' || $entry === '..') {
-            continue;
-        }
-        $child = $path . DIRECTORY_SEPARATOR . $entry;
-        if (is_dir($child)) {
-            cleanupTree($child);
-        } else {
-            @unlink($child);
-        }
-    }
-    @rmdir($path);
 }
 
 function handleSaveRecord(): never
@@ -900,18 +731,32 @@ if ($action === 'save_record') {
     handleSaveRecord();
 }
 if ($action === 'data') {
+    // Только метаданные: на 20 000 записей полный набор весит ~30 МБ, и его
+    // нельзя отдавать браузеру при каждом открытии. Сами записи приходят
+    // страницами через ?action=records.
     $dataset = loadDataset();
     $records = $dataset['records'] ?? [];
-    foreach ($records as &$record) {
-        if (is_array($record)) {
-            $record['fields'] = baseFields($record);
+    $bySource = [];
+    $regions = [];
+    foreach ($records as $record) {
+        if (!is_array($record) || !isset($record['id'])) {
+            continue;
+        }
+        $key = (string) ($record['source_key'] ?? '');
+        $bySource[$key] = ($bySource[$key] ?? 0) + 1;
+        $fields = baseFields($record);
+        $region = is_scalar($fields['Регион'] ?? '') ? trim((string) $fields['Регион']) : '';
+        if ($region !== '') {
+            $regions[$region] = true;
         }
     }
-    unset($record);
     sendJson([
         'origin' => $dataset['origin'] ?? '',
         'sheets' => $dataset['sheets'] ?? [],
-        'records' => $records,
+        'records' => [],
+        'recordCount' => count($bySource) ? array_sum($bySource) : 0,
+        'bySource' => $bySource,
+        'regions' => array_keys($regions),
         'demoOverrides' => loadDemoOverrides(),
         'managerChecks' => (object) docgenManagerChecks(),
         'customColumns' => $dataset['customColumns'] ?? [],
@@ -1039,16 +884,25 @@ button:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}
 .mapping-head strong{font-size:13px}.mapping-body{padding:0 14px 12px;display:flex;gap:7px;flex-wrap:wrap}
 .map-chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:7px;padding:5px 8px;background:#fafcff;font-size:11.5px;color:var(--muted)}
 .map-chip b{color:var(--ink);font-weight:650}.map-chip .state{font-size:10.5px;font-weight:750;color:var(--ok)}.map-chip.manual{background:#fff9ec;border-color:#f0d9a8}.map-chip.manual .state{color:var(--warn)}
-.var-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:7px;margin:11px 0 0}
-.var-row{display:flex;gap:9px;align-items:flex-start;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:#fbfdff;font-size:12.5px}
-.var-row.off{background:#fdf6f5;border-color:#eec9c4}
-.var-row label{display:flex;gap:8px;align-items:flex-start;cursor:pointer;flex:1;min-width:0}
-.var-row input{width:auto;height:auto;margin:2px 0 0;flex:none}
-.var-name{font-weight:650;color:var(--ink);overflow-wrap:anywhere}
-.var-state{font-size:11px;color:var(--muted);display:block}
+.var-list{display:flex;flex-wrap:wrap;gap:6px;margin:9px 0 0}
+.var-row{display:inline-flex;align-items:center;padding:0;border:1px solid var(--line);border-radius:999px;background:#fbfdff;font-size:12px;line-height:1}
+.var-row:hover{border-color:#b8cee1}
+.var-row.off{background:#fdf2f0;border-color:#e8bdb7}
+.var-row label{display:inline-flex;align-items:center;gap:6px;padding:6px 10px 6px 8px;cursor:pointer;min-width:0}
+.var-row input{width:13px;height:13px;margin:0;flex:none;cursor:pointer;accent-color:var(--brand)}
+.var-name{font-weight:650;color:var(--ink);white-space:nowrap}
 .var-row.off .var-name{text-decoration:line-through;color:#9a5a52}
-.var-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
-.var-tools .small-muted{flex:1;min-width:200px}
+.mailing-task{border:1px solid var(--line);border-radius:10px;background:#fbfdff;padding:11px 13px;margin-bottom:9px}
+.mailing-head{display:flex;gap:9px;align-items:center;flex-wrap:wrap;font-size:13.5px}
+.mailing-metrics{display:flex;gap:14px;flex-wrap:wrap;margin-top:7px;font-size:12.5px;color:var(--muted)}
+.mailing-metrics b{color:var(--ink)}
+.mailing-errors b{color:#b4453a}
+.mailing-bar{display:flex;height:7px;border-radius:999px;background:#e7eef5;overflow:hidden;margin-top:9px}
+.mailing-bar-sent{background:var(--brand);height:100%}
+.mailing-bar-ready{background:#8fc4a8;height:100%}
+.mailing-lasterror{margin-top:7px}
+.var-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:9px}
+.var-tools .small-muted{flex:1;min-width:180px}
 .var-chip{cursor:pointer;background:#fff;border:1px solid #bfd2e6;border-radius:7px;padding:5px 9px;font-size:11.5px;color:#174a7e;font-family:inherit}
 .var-chip:hover,.var-chip:focus-visible{background:#eaf3fc;border-color:var(--brand);outline:none}
 .letter-vars{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
@@ -1096,8 +950,35 @@ button:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}
 .legend{display:flex;align-items:center;gap:8px;margin:0 0 9px;color:var(--muted);font-size:12px;flex-wrap:wrap}
 .table-section{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden}
 .table-wrap{overflow:auto;max-height:63vh;min-height:280px}
-table{width:100%;border-collapse:separate;border-spacing:0;font-size:12.5px;min-width:950px}
-thead th{position:sticky;top:0;z-index:3;background:var(--head);color:#fff;text-align:left;padding:11px 10px;border-right:1px solid var(--head-line);font-size:11.5px;white-space:nowrap}
+table{width:100%;border-collapse:separate;border-spacing:0;font-size:12.5px;min-width:950px;table-layout:fixed}
+#recordsTable.cols-fit{width:100%!important;table-layout:auto}
+#recordsTable.cols-fit td,#recordsTable.cols-fit th .th-label{white-space:normal}
+td.clip{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+thead th{position:sticky;top:0;z-index:3;background:var(--head);color:#fff;text-align:left;padding:0;border-right:1px solid var(--head-line);font-size:11.5px;white-space:nowrap}
+.th-inner{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:9px 8px 9px 10px;min-height:34px}
+.th-label{overflow:hidden;text-overflow:ellipsis}
+.th-tools{display:flex;gap:2px;flex:none}
+.th-btn{border:0;background:rgba(255,255,255,.13);color:#fff;width:20px;height:20px;border-radius:4px;cursor:pointer;font-size:10px;line-height:1;display:flex;align-items:center;justify-content:center;padding:0}
+.th-btn:hover{background:rgba(255,255,255,.3)}
+.th-btn.active{background:#e8b33a;color:#3d2a00}
+.col-resizer{position:absolute;top:0;right:-3px;width:7px;height:100%;cursor:col-resize;z-index:4}
+.col-resizer:hover{background:rgba(255,255,255,.35)}
+body.col-resizing{cursor:col-resize;user-select:none}
+.filter-pop{position:fixed;z-index:60;width:270px;background:#fff;color:var(--ink);border:1px solid var(--line);border-radius:10px;box-shadow:0 14px 40px rgba(10,30,50,.22);padding:9px;font-size:12px;display:none}
+.filter-pop.open{display:block}
+.filter-pop input[type=search]{width:100%;height:28px;border:1px solid #cbd7e3;border-radius:6px;padding:0 8px;font:inherit;margin-bottom:7px}
+.filter-list{max-height:250px;overflow:auto;margin:0 -3px}
+.filter-opt{display:flex;align-items:center;gap:7px;padding:4px 6px;border-radius:6px;cursor:pointer;line-height:1.25}
+.filter-opt:hover{background:#f2f7fc}
+.filter-opt input{flex:none;margin:0}
+.filter-opt span{flex:1;min-width:0;overflow-wrap:anywhere}
+.filter-opt .cnt{flex:none;color:#8598ab;font-size:11px;font-variant-numeric:tabular-nums}
+.filter-actions{display:flex;gap:6px;justify-content:space-between;margin-top:8px;padding-top:8px;border-top:1px solid #eef2f7}
+.tbl-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;border-bottom:1px solid var(--line);background:#fbfcfe}
+.tbl-tools .small-muted{margin-left:auto}
+.chip-btn{border:1px solid var(--line);background:#fff;border-radius:7px;padding:4px 9px;font:inherit;font-size:11.5px;color:#33506b;cursor:pointer}
+.chip-btn:hover{border-color:#b8cee1;background:#f5faff}
+.chip-btn.on{background:#e8f1fb;border-color:#9dc2e4;color:var(--brand)}
 thead th:first-child{width:42px;text-align:center;left:0;z-index:5}
 tbody td{padding:8px 10px;border-bottom:1px solid #e7edf3;vertical-align:middle;color:#24394f;background:#fff}
 tbody tr:nth-child(even) td{background:#fbfdff}tbody tr:hover td{background:#f1f7fd}tbody tr.selected td{background:#edf6ff}
@@ -1178,7 +1059,25 @@ body.modal-open{overflow:hidden}
 .modal-details{border:1px solid var(--line);border-radius:9px;background:#fbfcfe;padding:10px 12px}
 .modal-details summary{cursor:pointer;font-size:12.5px;font-weight:700;color:#315c82}
 ".modal-details .modal-fields{margin-top:11px}
-.record-modal{width:min(1180px,100%)}.record-modal .modal-main{padding:16px 20px 20px;background:#f6f9fc}.record-modal .modal-section{background:#fff;border:1px solid var(--line);border-radius:11px;padding:12px 14px 15px;margin:0 0 12px;box-shadow:0 1px 4px rgba(18,59,99,.06)}.record-modal .modal-section h3{margin:0 0 11px;padding:0 0 8px;border-bottom:1px solid #e8eef4;display:flex;align-items:center;gap:8px;font-size:12.5px;letter-spacing:.01em}.record-modal .modal-section h3:before{content:'';width:4px;height:14px;border-radius:3px;background:var(--brand);flex:none}.record-modal .modal-fields{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 14px;align-items:start}.record-modal .modal-field{display:flex;flex-direction:column;gap:4px;min-width:0}.record-modal .modal-field.wide{grid-column:span 2}.record-modal .modal-field label{height:34px;min-height:34px;display:flex;align-items:flex-end;margin:0;line-height:1.25;overflow:hidden}.record-modal .modal-field input,.record-modal .modal-field textarea{min-height:38px;height:38px}.record-modal .modal-field textarea{min-height:76px;height:auto}.record-modal .case-grid{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}.record-modal .manager-check-detail .manager-check-values{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+.record-modal{width:min(1180px,100%)}.record-modal .modal-main{padding:16px 20px 20px;background:#f6f9fc}.record-modal .modal-section{background:#fff;border:1px solid var(--line);border-radius:11px;padding:11px 14px 13px;margin:0 0 11px;box-shadow:0 1px 4px rgba(18,59,99,.06)}.record-modal .modal-section h3{margin:0 0 10px;padding:0 0 7px;border-bottom:1px solid #e8eef4;display:flex;align-items:center;gap:8px;font-size:12.5px;letter-spacing:.01em}.record-modal .modal-section h3:before{content:'';width:4px;height:14px;border-radius:3px;background:var(--brand);flex:none}
+/* Колонки подстраиваются под ширину: узкие поля (ИНН, КПП, ОГРН, email) встают
+   в один ряд, а не растягиваются на треть окна. Подпись больше не резервирует
+   34 px — из-за этого резерва карточка была вдвое выше содержимого. */
+.record-modal .modal-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:9px 12px;align-items:start}
+.record-modal .modal-field{display:flex;flex-direction:column;gap:3px;min-width:0}
+.record-modal .modal-field.wide{grid-column:span 2;min-width:290px}
+.record-modal .modal-field label{display:flex;align-items:center;gap:5px;min-height:0;margin:0;line-height:1.2;font-size:11px;font-weight:700;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.record-modal .modal-field input,.record-modal .modal-field textarea{width:100%;border:1px solid #cbd7e3;border-radius:7px;padding:6px 9px;background:#fff;color:var(--ink);font-size:12.5px;font-family:inherit;min-height:34px;height:34px}
+.record-modal .modal-field textarea{min-height:34px;height:auto;line-height:1.35;resize:vertical}
+.record-modal .modal-field input:focus,.record-modal .modal-field textarea:focus{border-color:var(--brand);box-shadow:0 0 0 3px rgba(14,79,138,.1);outline:none}
+.record-modal .field-badge{flex:none;font-size:9px;font-weight:800;letter-spacing:.03em;text-transform:uppercase;border-radius:4px;padding:1px 4px}
+.record-modal .field-badge.auto{color:#0f7b4f;background:var(--ok-bg)}
+.record-modal .field-badge.source{color:#8a6b12;background:#fdf6df}
+.record-modal .field-derived{border:1px dashed #cddceb;border-radius:7px;background:#fbfdff;padding:6px 9px;min-height:34px;display:flex;align-items:center;font-size:12.5px;color:#234765;overflow-wrap:anywhere}
+.record-modal .field-derived.empty{color:#93a3b4;font-style:italic}
+.record-modal .case-grid{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.record-modal .manager-check-detail .manager-check-values{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
+@media (max-width:780px){.record-modal .modal-field.wide{grid-column:1/-1;min-width:0}}
 .modal-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 20px;border-top:1px solid var(--line);background:#fbfdff}
 .modal-actions .right{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
 .dadata-map-row{display:grid;grid-template-columns:minmax(210px,1fr) minmax(200px,1fr) minmax(180px,1fr);gap:10px;align-items:center;border:1px solid var(--line);border-radius:9px;background:#fff;padding:9px 11px;margin-bottom:8px}
@@ -1220,7 +1119,7 @@ body.modal-open{overflow:hidden}
 @media(max-width:650px){
   .modal-backdrop{padding:0}.modal{height:100vh;max-height:100vh;border-radius:0}
   .modal-head,.modal-main,.modal-actions{padding-left:14px;padding-right:14px}
-  .modal-fields,.record-modal .modal-fields{grid-template-columns:1fr}.record-modal .modal-field.wide{grid-column:1}.case-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.manager-check-detail .manager-check-values,.record-modal .manager-check-detail .manager-check-values{grid-template-columns:1fr}
+  .modal-fields,.record-modal .modal-fields{grid-template-columns:1fr}.record-modal .modal-field.wide{grid-column:1;min-width:0}.case-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.manager-check-detail .manager-check-values,.record-modal .manager-check-detail .manager-check-values{grid-template-columns:1fr}
   .inflection-head{display:block}.inflection-head .small-muted{text-align:left;max-width:none;margin-top:4px}
   .modal-actions{align-items:stretch;flex-direction:column}.modal-actions .right{justify-content:flex-end}
   .settings-grid,.html-editor-grid,.queue-review-main,.table-tools-grid{grid-template-columns:1fr}
@@ -1408,6 +1307,7 @@ body.modal-open{overflow:hidden}
 
   <section class="toolbar">
     <button class="btn-primary" id="generateBtn" disabled>Сформировать PDF и подготовить очередь</button>
+    <button class="btn-ghost" id="createMailingBtn" type="button" title="Для баз больше 300 писем: документы генерируются в фоне, по мере отправки">Создать задачу рассылки</button>
     <button class="btn-ghost" id="checkManagersBtn" type="button" disabled>Сверить руководителей по ИНН</button>
     <button class="btn-ghost" id="refreshFromDadataBtn" type="button" disabled>Обновить через DaData</button>
     <button class="btn-ghost" id="selectFilteredBtn" type="button">Выбрать все по фильтру</button>
@@ -1492,8 +1392,15 @@ body.modal-open{overflow:hidden}
   <div class="legend"><span class="badge active">Действует</span><span class="badge inactive">Не действует</span><span class="badge archive">Архивная запись</span><span class="manager-check-badge match">ФИО совпало</span><span class="manager-check-badge mismatch">ФИО отличается</span><span>Результаты DaData подсвечиваются в таблице; переданные сведения проверяйте вручную.</span></div>
 
   <section class="table-section">
+    <div class="tbl-tools" id="tableTools">
+      <button type="button" class="chip-btn" id="fitColumnsBtn" title="Растянуть столбцы по ширине окна">По ширине окна</button>
+      <button type="button" class="chip-btn" id="resetColumnsBtn" title="Вернуть исходные ширины столбцов">Сбросить ширины</button>
+      <button type="button" class="chip-btn" id="resetFiltersBtn" title="Снять все фильтры в шапке">Сбросить фильтры</button>
+      <span class="small-muted" id="tableToolsHint">Ширину столбца можно потянуть за правую границу заголовка; настройки запоминаются на сервере.</span>
+    </div>
     <div class="table-wrap" id="tableWrap" hidden>
       <table id="recordsTable">
+        <colgroup id="tableColgroup"></colgroup>
         <thead id="tableHead"></thead>
         <tbody id="tableBody"></tbody>
       </table>
@@ -1505,11 +1412,16 @@ body.modal-open{overflow:hidden}
       <span>Можно отметить строки вручную или выбрать все записи, подходящие под фильтр.</span>
     </div>
   </section>
+  <section class="queue-section" id="mailingTasks">
+    <div class="queue-head"><div><h2>Задачи рассылки</h2><p>Для больших баз: 4 000–20 000 писем. Создание задачи только запоминает отбор — документы генерируются в фоне порциями, по мере отправки. Так не нужно ждать час и не нужно держать 20 000 PDF на диске сразу. Разовые пачки до 300 писем формируются кнопкой «Сформировать» и появляются в очереди ниже.</p></div><div class="queue-tools"><span class="pill" id="mailingCount">Задачи загружаются…</span><button type="button" class="btn-ghost btn-small" id="refreshMailingBtn">Обновить</button></div></div>
+    <div id="mailingList" class="queue-list"><div class="empty-state">Загружаем задачи…</div></div>
+  </section>
   <section class="queue-section" id="emailQueue">
     <div class="queue-head"><div><h2>Очередь писем</h2><p>Здесь только пачки, ожидающие ручной проверки. Сначала формируется очередь писем, потом — на этом экране — выбирается ящик, из которого пачка пойдёт: откройте аккордеон, проверьте письма, выберите отправителя и передайте пачку в ручную очередь или, с явным разрешением, в расписание. Остальные пачки — в <button type="button" class="link-button" data-open-manager>менеджере очереди</button>.</p></div><div class="queue-tools"><span class="pill" id="queueCount">Очередь загружается…</span><button type="button" class="btn-ghost btn-small" data-open-manager>Менеджер очереди</button><button type="button" class="btn-ghost btn-small" id="refreshQueueBtn">Обновить очередь</button></div></div>
     <div id="queueList" class="queue-list"><div class="empty-state">Загружаем очередь…</div></div>
   </section>
 </main>
+<div class="filter-pop" id="filterPop" role="dialog" aria-label="Фильтр по столбцу"></div>
 <div class="modal-backdrop" id="recordModal" hidden>
   <section class="modal record-modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal-head">
@@ -1681,6 +1593,34 @@ body.modal-open{overflow:hidden}
 const SAMPLE_TEMPLATE_INFO = <?= json_encode($sampleInfo, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
 const CSRF_TOKEN = <?= json_encode(docgenCsrfToken(), JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
 const PAGE_SIZE = 30;
+// Колонки таблицы: ключ, подпись, ширина по умолчанию. Ширины и порядок
+// пользователь меняет мышкой; настройки хранятся на сервере (общие для всех).
+const TABLE_COLUMNS = [
+  {key:'Регион', label:'Регион', width:130, filterable:true, facet:'Регион'},
+  {key:'Адресат', label:'Адресат / ФИО руководителя', width:250},
+  {key:'Должность', label:'Должность', width:230, filterable:true, facet:'Должность'},
+  {key:'ИНН', label:'ИНН', width:110},
+  {key:'Сверка', label:'Сверка DaData', width:150, filterable:true, facet:'Сверка'},
+  {key:'Статус', label:'Статус', width:120, filterable:true, facet:'Статус ЕГРЮЛ'},
+  {key:'Карточка', label:'Карточка', width:100},
+];
+let tableState = {widths:{}, fit:false, facets:{}, page:1, pageCount:1, total:0, summary:null, facetsData:{}};
+// Карточка может быть открыта для записи не с текущей страницы: держим
+// загруженные по id записи здесь, чтобы card/сохранение/DaData их находили.
+const recordCache = new Map();
+function cacheRecords(list) { (list||[]).forEach(r => r && r.id && recordCache.set(r.id, r)); }
+function findRecord(id) { return recordCache.get(id) || (dataset.records||[]).find(r => r.id === id) || null; }
+async function fetchRecord(id) {
+  const cached = findRecord(id);
+  if (cached) return cached;
+  const response = await fetch(`?action=record&id=${encodeURIComponent(id)}`, {cache:'no-store'});
+  const payload = await response.json();
+  if (!response.ok || !payload.ok) throw new Error(payload.error || 'Не удалось прочитать карточку.');
+  cacheRecords([payload.record]);
+  return payload.record;
+}
+let tableLoadToken = 0;
+let tableLoading = false;
 let dataset = {records: [], sheets: [], demoOverrides: {}, managerChecks: {}};
 let templateInfo = SAMPLE_TEMPLATE_INFO;
 let templateMode = 'saved';
@@ -1689,6 +1629,7 @@ let templateFile = null;
 let templateLibrary = [];
 let editingHtmlTemplateId = '';
 let queueItems = [];
+let mailingTasks = [];
 let reviewBatches = [];
 let activeQueueItemId = '';
 let activeQueuePreview = 'pdf';
@@ -1729,10 +1670,14 @@ let inflectRequestId = 0;
 let derivedManual = {nameDative:false, jobDative:false, initials:false, nameParts:false, salutation:false};
 let modalSourceEdited = {name:false,job:false};
 const MODAL_CORE_GROUPS = [
-  {title:'Адресат и обращение', fields:['Регион','Наименование (ЕГРЮЛ/лист)','Полное наименование','ФИО','ФИО ДП','Фамилия И.О.','Имя Отчество','Обращение']},
+  {title:'Адресат и обращение', fields:['Регион','Наименование (ЕГРЮЛ/лист)','Полное наименование','ФИО','Имя Отчество','ФИО ДП','Фамилия И.О.','Обращение']},
   {title:'Должность', fields:['Должность','Должность руководителя','Должность руководителя дательный']},
-  {title:'Реквизиты и связь', fields:['ИНН','КПП','ОГРН','Юридический адрес','Основной email','Доп./старые email','Официальный сайт']},
+  {title:'Реквизиты и связь', fields:['ИНН','КПП','ОГРН','Основной email','Официальный сайт','Юридический адрес','Доп./старые email']},
 ];
+// Поля, которые считаются автоматически: метка «АВТО» в подписи.
+const MODAL_AUTO_FIELDS = new Set(['ФИО ДП','Фамилия И.О.','Имя Отчество','Обращение','Должность руководителя дательный']);
+// Расчётные поля, которые удобнее показать как результат, а не как ввод.
+const MODAL_DERIVED_FIELDS = new Set(['Имя Отчество']);
 const CASE_LABELS_CHECK = [
   ['nominative','Именительный'],['genitive','Родительный'],
   ['accusative','Винительный'],['ablative','Творительный'],['prepositional','Предложный']
@@ -1830,7 +1775,16 @@ async function confirmExcelImport() {
 }
 async function exportExcel() {
   const scope=$('excelExportScope').value;
-  const ids=scope==='all'?[]:(scope==='filtered'?getFilteredRecords().map(record=>record.id):[...selectedIds]);
+  let ids=[...selectedIds];
+  if(scope==='filtered'){
+    // Весь набор под фильтром живёт на сервере: запрашиваем только ID.
+    try{
+      const response=await fetch(`?action=records_ids&${tableQueryParams(1).toString()}`,{cache:'no-store'});
+      const payload=await response.json();
+      if(!response.ok||!payload.ok)throw new Error(payload.error||'Не удалось получить записи по фильтру.');
+      ids=payload.ids||[];
+    }catch(error){showToast(error.message||'Ошибка выгрузки по фильтру.','error');return;}
+  }
   if(scope!=='all'&&!ids.length){showToast(scope==='selected'?'Отметьте строки для экспорта.':'По текущему фильтру нет записей.','error');return;}
   const button=$('exportExcelBtn');button.disabled=true;button.textContent='Готовим XLSX…';
   const form=new FormData();form.append('scope',scope==='all'?'all':'subset');if(scope!=='all')form.append('record_ids',JSON.stringify(ids));
@@ -1838,7 +1792,7 @@ async function exportExcel() {
     const response=await fetch('?action=export_excel',{method:'POST',headers:csrfHeaders(),body:form});
     if(!response.ok){let message='Не удалось сформировать Excel.';try{const body=await response.json();message=body.error||message;}catch{}throw new Error(message);}
     const blob=await response.blob();const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download='Выгрузка_таблиц.xlsx';document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
-    showToast(`Книга XLSX сформирована: ${ids.length||dataset.records.length} записей.`,'success');
+    showToast(`Книга XLSX сформирована: ${ids.length||Number(tableState.total||0)} записей.`,'success');
   }catch(error){showToast(error.message||'Ошибка экспорта Excel.','error');}
   finally{button.disabled=false;button.textContent='Скачать книгу XLSX';}
 }
@@ -1906,10 +1860,12 @@ async function tableToolPost(action,values) {
 }
 async function reloadDatasetAfterTableChange(preferredSource='all') {
   const response=await fetch('?action=data',{cache:'no-store'});if(!response.ok)throw new Error('Не удалось обновить таблицу после изменения структуры.');
-  dataset=await response.json();managerChecks=dataset.managerChecks||{};selectedIds.clear();overrides={};populateSources();
+  const meta=await response.json();
+  dataset={...meta,records:[]};managerChecks=meta.managerChecks||{};selectedIds.clear();overrides={};recordCache.clear();populateSources();
   if(preferredSource&&[...sourceSelect.options].some(option=>option.value===preferredSource))sourceSelect.value=preferredSource;
-  updateRegionOptions(false);updateMapping();renderTable();
-  $('dbBadge').textContent=`${dataset.records.length.toLocaleString('ru-RU')} записей · демо-копия`;
+  updateRegionOptions(false);updateMapping();
+  await loadTablePage(1);
+  $('dbBadge').textContent=`${Number(meta.recordCount||0).toLocaleString('ru-RU')} записей · книга`;
 }
 async function addTableColumn() {
   const input=$('newTableColumn'),name=input.value.trim();if(!name){input.focus();showToast('Введите название новой колонки.','error');return;}
@@ -1983,8 +1939,8 @@ function modalFieldLabel(name) {
     'Фамилия И.О.':'Фамилия и инициалы',
     'Имя Отчество':'Имя и отчество для обращения',
     'Обращение':'Обращение',
-    'Должность':'Должность для обращения',
-    'Должность руководителя':'Полная должность руководителя из книги',
+    'Должность':'Должность в книге',
+    'Должность руководителя':'Полная должность руководителя',
     'Должность руководителя дательный':'Должность для письма — дательный падеж',
     'Юридический адрес':'Юридический адрес',
     'Основной email':'Основной email (получатель)',
@@ -1993,16 +1949,53 @@ function modalFieldLabel(name) {
   };
   return labels[name]||name;
 }
+// Короткие подписи: полное название остаётся в title, поэтому колонки не
+// растягиваются из-за двухстрочных заголовков.
+function modalShortLabel(name) {
+  const short={
+    'Наименование (ЕГРЮЛ/лист)':'Наименование по книге / ЕГРЮЛ',
+    'Полное наименование':'Полное наименование для письма',
+    'ФИО':'ФИО адресата',
+    'ФИО ДП':'ФИО ДП',
+    'Фамилия И.О.':'Фамилия И.О.',
+    'Имя Отчество':'Имя Отчество',
+    'Должность':'Должность в книге',
+    'Должность руководителя':'Полная должность руководителя',
+    'Должность руководителя дательный':'Должность — дательный падеж',
+    'Основной email':'Основной email',
+    'Доп./старые email':'Доп. / старые email (CC)'
+  };
+  return short[name]||modalFieldLabel(name);
+}
 function modalFieldMarkup(name, value) {
   const longField=['Полное наименование','Наименование (ЕГРЮЛ/лист)','Должность руководителя','Юридический адрес','Источник и примечания','Доп./старые email'].includes(name) || String(value??'').length>110;
+  const badge=MODAL_AUTO_FIELDS.has(name)
+    ? '<span class="field-badge auto">авто</span>'
+    : (['ФИО','Должность','Регион','ИНН','КПП','ОГРН'].includes(name) ? '<span class="field-badge source">источник</span>' : '');
+  const label=`<label title="${esc(modalFieldLabel(name))}">${esc(modalShortLabel(name))}${badge}</label>`;
+  if (MODAL_DERIVED_FIELDS.has(name)) {
+    return `<div class="modal-field${longField?' wide':''}">${label}<div class="field-derived${String(value??'').trim()?'':' empty'}" data-modal-derived="${esc(name)}">${String(value??'').trim()?esc(value):'посчитается по ФИО'}</div><input type="hidden" data-modal-field="${esc(name)}" value="${esc(value)}"></div>`;
+  }
   const field=longField
     ? `<textarea data-modal-field="${esc(name)}" aria-label="${esc(modalFieldLabel(name))}">${esc(value)}</textarea>`
     : `<input type="text" data-modal-field="${esc(name)}" aria-label="${esc(modalFieldLabel(name))}" value="${esc(value)}" placeholder="Введите значение">`;
-  return `<div class="modal-field${longField?' wide':''}"><label title="${esc(modalFieldLabel(name))}">${esc(modalFieldLabel(name))}</label>${field}</div>`;
+  return `<div class="modal-field${longField?' wide':''}">${label}${field}</div>`;
+}
+// Расчётное поле показываем текстом, но значения читаем и пишем как обычно:
+// служебный input остаётся в разметке, поэтому readModalFields() не меняется.
+function syncDerivedFields() {
+  document.querySelectorAll('[data-modal-derived]').forEach(node=>{
+    const name=node.dataset.modalDerived;
+    const input=modalInput(name);
+    const value=(input?.value||'').trim();
+    node.textContent=value||'посчитается по ФИО';
+    node.classList.toggle('empty',!value);
+  });
 }
 function renderRecordFields(values) {
   const coreNames=new Set(MODAL_CORE_GROUPS.flatMap(group=>group.fields));
   $('modalCoreFields').innerHTML=MODAL_CORE_GROUPS.map(group=>`<section class="modal-section"><h3>${esc(group.title)}</h3><div class="modal-fields">${group.fields.map(name=>modalFieldMarkup(name,values[name]??'')).join('')}</div></section>`).join('');
+  syncDerivedFields();
   const extraNames=[...new Set([...(templateInfo.fields||[]),...Object.keys(values)])].filter(name=>!coreNames.has(name));
   $('modalExtraFields').innerHTML=extraNames.length
     ? `<div class="modal-fields">${extraNames.map(name=>modalFieldMarkup(name,values[name]??'')).join('')}</div>`
@@ -2067,6 +2060,7 @@ function renderRecipientInflections(result, applyChangedFields=false) {
     if (modalSourceEdited.name && !derivedManual.salutation && result.salutation) setModalField('Обращение',result.salutation);
     if (modalSourceEdited.job && !derivedManual.jobDative && result.jobRecognized) setModalField('Должность руководителя дательный',result.jobCases.dative);
   }
+  syncDerivedFields();
 }
 function updateInflections(sourceKind='') {
   if (!activeModalRecordId) return;
@@ -2095,9 +2089,12 @@ function updateInflections(sourceKind='') {
     }
   },sourceKind?220:0);
 }
-function openRecordCard(id) {
-  const record=dataset.records.find(item=>item.id===id);
-  if(!record) return;
+async function openRecordCard(id) {
+  let record=findRecord(id);
+  if(!record){
+    try{ record=await fetchRecord(id); }
+    catch(e){ showToast(e.message||'Не удалось открыть карточку.','error'); return; }
+  }
   activeModalRecordId=id;
   const values={...(record.fields||{}),...(overrides[id]||{})};
   for(const group of MODAL_CORE_GROUPS) for(const name of group.fields) if(values[name]===undefined) values[name]='';
@@ -2115,6 +2112,7 @@ function openRecordCard(id) {
   $('modalCloseBtn').focus();
   document.querySelectorAll('[data-modal-field]').forEach(input=>input.addEventListener('input',()=>{
     const name=input.dataset.modalField;
+    syncDerivedFields();
     if(name==='ФИО' || (name==='Руководитель'&&!modalInput('ФИО')?.value.trim())) updateInflections('name');
     else if(name==='Должность' || (name==='Должность руководителя'&&!modalInput('Должность')?.value.trim())) updateInflections('job');
     else if(name==='ФИО ДП') derivedManual.nameDative=true;
@@ -2142,10 +2140,11 @@ async function saveRecordCard() {
     const response=await fetch('?action=save_record',{method:'POST',headers:csrfHeaders(),body:fd});
     const payload=await response.json();
     if(!response.ok||!payload.ok) throw new Error(payload.error||'Не удалось сохранить карточку.');
+    cacheRecords([payload.record]);
     const index=dataset.records.findIndex(item=>item.id===id);
     if(index>=0) dataset.records[index]=payload.record;
     delete overrides[id];
-    closeRecordCard();updateMapping();renderTable();
+    closeRecordCard();updateMapping();loadTablePage();
     showToast('Карточка сохранена. Эти данные будут использованы при формировании PDF и DOCX.','success');
   } catch(e) {
     showToast(e.message||'Ошибка сохранения карточки.','error');
@@ -2153,33 +2152,27 @@ async function saveRecordCard() {
     button.disabled=false;button.textContent=old;
   }
 }
+// В браузере лежит только текущая страница, поэтому «все записи набора» —
+// это счётчик с сервера, а не массив dataset.records.
 function activeSourceRecords() {
-  const key=sourceSelect.value;
-  return dataset.records.filter(r => key === 'all' || r.source_key === key);
+  return dataset.records || [];
+}
+function activeSourceCount() {
+  const key = sourceSelect.value;
+  return key === 'all' ? Number(tableState.total || 0) : Number((dataset.bySource||{})[key] || tableState.total || 0);
 }
 function updateRegionOptions(keepCurrent=true) {
   const old=keepCurrent ? regionSelect.value : '';
-  const records=activeSourceRecords();
-  const regions=[...new Set(records.map(r=>fieldValue(r,'Регион')).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ru'));
+  const regions=[...(dataset.regions||[])].sort((a,b)=>a.localeCompare(b,'ru'));
   regionSelect.innerHTML='<option value="all">Все регионы</option>'+regions.map(r=>`<option value="${esc(r)}">${esc(r)}</option>`).join('');
   if (regions.includes(old)) regionSelect.value=old;
   else if (sourceSelect.value==='guber' && regions.includes('Астраханская область')) regionSelect.value='Астраханская область';
   else regionSelect.value='all';
 }
+// Выборка целиком живёт на сервере (?action=records). Здесь — только
+// текущая страница, чтобы случайно не вернуть «весь набор из 30 строк».
 function getFilteredRecords() {
-  const source=sourceSelect.value;
-  const region=regionSelect.value;
-  const query=$('searchInput').value.trim().toLocaleLowerCase('ru');
-  return dataset.records.filter(r=>{
-    if (source!=='all' && r.source_key!==source) return false;
-    if (region!=='all' && fieldValue(r,'Регион')!==region) return false;
-    if (query) {
-      const f=r.fields||{};
-      const hay=[r.source, ...Object.values(f)].join(' ').toLocaleLowerCase('ru');
-      if (!hay.includes(query)) return false;
-    }
-    return true;
-  });
+  return dataset.records || [];
 }
 function getUnmappedFields() {
   const records=activeSourceRecords();
@@ -2206,13 +2199,16 @@ function updateMapping() {
     const state=complete?'колонка книги':(count?`частично · ${count}/${records.length}`:'ручное поле');
     return `<span class="map-chip ${complete?'':'manual'}"><b>${esc(name)}</b><span class="state">${state}</span></span>`;
   }).join('');
+  // Каждая переменная — компактный чип в общей строке: отключённая галочка
+  // означает «код удалить из документа», включённая — «подставить значение».
   const rows=fields.map(name=>{
     const off=excluded.has(name);
-    return `<div class="var-row ${off?'off':''}"><label><input type="checkbox" data-var-exclude="${esc(name)}" ${off?'checked':''}><span><span class="var-name">${'{'+esc(name)+'}'}</span><span class="var-state">${off?'код будет удалён из документа':'подставляется значением из данных'}</span></span></label></div>`;
+    const hint=off?'Код будет удалён из документа':'Подставляется значением из данных';
+    return `<span class="var-row ${off?'off':''}"><label title="${esc(hint)}"><input type="checkbox" data-var-exclude="${esc(name)}" ${off?'checked':''} aria-label="${esc(name)}: ${esc(hint)}"><span class="var-name">${'{'+esc(name)+'}'}</span></label></span>`;
   }).join('');
   const offCount=fields.filter(name=>excluded.has(name)).length;
   $('mappingBody').innerHTML=chips+`<span class="small-muted" style="align-self:center">${fields.length} полей · ${counts.filter((count,index)=>records.length>0&&count===records.length).length} полностью сопоставлено</span>`
-    +'<div style="width:100%;margin-top:12px"><b class="small-muted">Отключить заполнение отдельных переменных</b><span class="small-muted" style="display:block;margin-top:3px">Снимите отметку — код не будет заменяться значением, а удалится из документа вместе с пустыми скобками и запятыми. Сам шаблон не меняется.</span></div>'
+    +'<div style="width:100%;margin-top:11px"><b class="small-muted">Отключить заполнение отдельных переменных</b><span class="small-muted"> · снимите отметку — код удалится из документа вместе с пустыми скобками и запятыми; сам шаблон не меняется</span></div>'
     +`<div class="var-list">${rows}</div>`
     +`<div class="var-tools"><span class="small-muted" id="varExcludeFeedback">${offCount?(offCount+' отключено · значения по ним не требуются'):'Все переменные подставляются'}</span><button type="button" class="btn-ghost btn-small" id="varExcludeAllBtn">Отключить все</button><button type="button" class="btn-ghost btn-small" id="varExcludeNoneBtn">Включить все</button><button type="button" class="btn-ghost btn-small" id="varExcludeSaveBtn">Сохранить для шаблона</button></div>`;
   const list=$('mappingBody').querySelector('.var-list');
@@ -2268,80 +2264,239 @@ function updateManagerCheckButton() {
   button.title=!dadataConfigured?'Сначала сохраните API-ключ DaData в настройках.':'Проверка выполняется только вручную для отмеченных записей.';
   updateDadataRefreshButton();
 }
+function tableColumnWidth(key) {
+  const column = TABLE_COLUMNS.find(c => c.key === key);
+  return Number(tableState.widths[key] || column?.width || 130);
+}
+function tableQueryParams(extraPage) {
+  const params = new URLSearchParams();
+  params.set('page', String(extraPage || tableState.page || 1));
+  params.set('source', sourceSelect.value || 'all');
+  params.set('region', regionSelect.value || 'all');
+  const query = $('searchInput').value.trim();
+  if (query) params.set('query', query);
+  const facets = {};
+  Object.entries(tableState.facets).forEach(([column, values]) => {
+    if (Array.isArray(values) && values.length) facets[column] = values;
+    else if (Array.isArray(values) && values.length === 0) facets[column] = [];
+  });
+  if (Object.keys(facets).length) params.set('facets', JSON.stringify(facets));
+  return params;
+}
+// Страница книги приходит с сервера: браузер не держит 20 000 записей.
+async function loadTablePage(page) {
+  if (page) tableState.page = page;
+  const token = ++tableLoadToken;
+  tableLoading = true;
+  try {
+    const response = await fetch(`?action=records&${tableQueryParams().toString()}`, {cache:'no-store'});
+    if (!response.ok) throw new Error('Не удалось загрузить страницу книги.');
+    const payload = await response.json();
+    if (token !== tableLoadToken) return;   // ответ устарел — пришёл новый запрос
+    tableState.page = payload.page;
+    tableState.pageCount = payload.pageCount;
+    tableState.total = payload.total;
+    tableState.summary = payload.summary || null;
+    tableState.facetsData = payload.facets || {};
+    dataset.records = payload.records || [];
+    updateTableSummary();
+  } catch(e) {
+    if (token === tableLoadToken) showToast(e.message||'Ошибка загрузки книги.','error');
+  } finally {
+    if (token === tableLoadToken) tableLoading = false;
+  }
+  renderTable();
+}
+function updateTableSummary() {
+  const s = tableState.summary;
+  if (!s) return;
+  $('dbBadge').textContent = `${Number(s.total).toLocaleString('ru-RU')} записей · книга`;
+  $('dbBadge').className='pill ok';
+  $('filteredCount').textContent = String(s.filtered);
+  $('sourceCount').textContent = `${Number(s.total).toLocaleString('ru-RU')} записей в книге`;
+  const filtered = Number(s.filtered) !== Number(s.total);
+  $('tableToolsHint').textContent = filtered
+    ? `Отфильтровано ${s.filtered.toLocaleString('ru-RU')} из ${s.total.toLocaleString('ru-RU')} · ширину столбца тяните за границу заголовка`
+    : 'Ширину столбца можно потянуть за правую границу заголовка; настройки запоминаются на сервере.';
+}
+function renderColgroup() {
+  const table = $('recordsTable');
+  const cols = TABLE_COLUMNS.map(c => `<col>`).join('');
+  $('tableColgroup').innerHTML = `<col style="width:42px">` + cols;
+  if (tableState.fit) {
+    // «По ширине окна»: фиксированные ширины отключаем, браузер распределит сам.
+    $('tableColgroup').innerHTML = '';
+    table.classList.add('cols-fit');
+    table.style.width = '100%';
+    $('fitColumnsBtn').classList.add('on');
+    return;
+  }
+  table.classList.remove('cols-fit');
+  $('fitColumnsBtn').classList.remove('on');
+  const total = 42 + TABLE_COLUMNS.reduce((sum, c) => sum + tableColumnWidth(c.key), 0);
+  table.style.width = total + 'px';
+}
+function tableHeaderCell(col) {
+  const active = Array.isArray(tableState.facets[col.facet]) ? tableState.facets[col.facet].length : null;
+  const filterBtn = col.filterable
+    ? `<button type="button" class="th-btn ${active!==null?'active':''}" data-facet="${esc(col.facet)}" title="Фильтр по столбцу${active!==null?` · выбрано ${active}`:''}">▾</button>`
+    : '';
+  return `<th data-col="${esc(col.key)}" style="${tableState.fit?'':'width:'+tableColumnWidth(col.key)+'px'}">
+    <div class="th-inner"><span class="th-label" title="${esc(col.label)}">${esc(col.label)}</span><span class="th-tools">${filterBtn}</span></div>
+    <div class="col-resizer" data-resize="${esc(col.key)}" title="Потяните, чтобы изменить ширину"></div></th>`;
+}
 function renderTable() {
-  if (!dataset.records.length) return;
-  const filtered=getFilteredRecords();
-  const pageCount=Math.max(1,Math.ceil(filtered.length/PAGE_SIZE));
-  pageNumber=Math.min(pageNumber,pageCount);
-  const start=(pageNumber-1)*PAGE_SIZE;
-  const pageRows=filtered.slice(start,start+PAGE_SIZE);
-  const unknownFields=getUnmappedFields();
-  const customColumns=(dataset.customColumns||[]).filter(name=>!unknownFields.includes(name));
-  const headers=`<tr><th><input class="check" type="checkbox" id="checkPage" title="Выбрать ${pageRows.length} записей только на этой странице; всего в выборке ${filtered.length}"></th><th>Регион</th><th>Адресат / ФИО руководителя</th><th>Должность</th><th>ИНН</th><th>Сверка DaData</th><th>Статус</th><th>Карточка</th>${customColumns.map(name=>`<th>${esc(name)}</th>`).join('')}${unknownFields.map(f=>`<th>Ручное поле: ${esc(f)}</th>`).join('')}</tr>`;
-  $('tableHead').innerHTML=headers;
-  tableBody.innerHTML=pageRows.map(r=>{
-    const f=r.fields||{}; const id=r.id;
-    const person=fieldValue(r,'Руководитель')||fieldValue(r,'ФИО')||'—';
-    const position=fieldValue(r,'Должность руководителя')||fieldValue(r,'Должность')||'—';
-    const region=fieldValue(r,'Регион')||'—';
-    const inn=fieldValue(r,'ИНН')||'—';
-    const managerCheck=getManagerCheck(r);
-    const nameMismatch=['name_mismatch','both_mismatch'].includes(managerCheck?.status);
-    const positionMismatch=['position_mismatch','both_mismatch'].includes(managerCheck?.status);
-    const rowClasses=[selectedIds.has(id)?'selected':'',nameMismatch?'manager-name-mismatch':'',positionMismatch?'manager-position-mismatch':''].filter(Boolean).join(' ');
-    const check=selectedIds.has(id)?'checked':'';
-    const nameTitle=nameMismatch?`DaData: ${managerCheck.managerName||'ФИО не получено'}`:'';
-    const nameNote=nameMismatch?`<span class="manager-name-note">DaData: ${esc(managerCheck.managerName||'не указано')}</span>`:'';
-    const positionNote=positionMismatch?`<span class="manager-position-note">DaData: ${esc(managerCheck.managerPost||'не указана')}</span>`:'';
-    const extraColumns=customColumns.map(name=>`<td title="${esc(fieldValue(r,name))}">${esc(fieldValue(r,name)||'—')}</td>`).join('');
-    const manual=unknownFields.map(name=>{
-      const preset=(dataset.demoOverrides?.[id]||{})[name]??'';
-      const current=(overrides[id]||{})[name]??(fieldValue(r,name)||preset);
-      const bookName=fieldValue(r,'Наименование (ЕГРЮЛ/лист)');
-      const fallback=name==='Полное наименование'&&bookName?` · пустое значение → ${bookName}`:'';
-      const sourceNote=id==='guber-0037' && name==='Полное наименование' ? ' · из PDF-примера' : '';
-      const placeholder=name==='Полное наименование'&&bookName?bookName:'Введите значение';
-      return `<td><input class="manual-input" type="text" data-record-id="${esc(id)}" data-manual-field="${esc(name)}" value="${esc(current)}" placeholder="${esc(placeholder)}" title="Нет одноимённой колонки; задайте значение явно${esc(fallback)}${esc(sourceNote)}"></td>`;
-    }).join('');
-    return `<tr class="${rowClasses}" data-id="${esc(id)}"><td><input class="check row-check" type="checkbox" data-id="${esc(id)}" ${check} aria-label="Выбрать ${esc(person)}"></td><td><div class="cell-main">${esc(region)}</div><div class="cell-sub">${esc(r.source)}</div></td><td><div class="cell-main"${nameTitle?` title="${esc(nameTitle)}"`:''}>${esc(person)}</div>${nameNote}<div class="cell-sub">${esc(fieldValue(r,'Фамилия И.О.'))}</div></td><td>${esc(position)}${positionNote}</td><td>${esc(inn)}</td><td>${managerCheckBadgeMarkup(managerCheck)}</td><td>${statusBadge(r)}</td><td><button type="button" class="btn-ghost btn-small edit-record" data-edit-id="${esc(id)}">Карточка</button></td>${extraColumns}${manual}</tr>`;
+  const pageRows = dataset.records || [];
+  renderColgroup();
+  const headers = `<tr><th class="col-check"><input class="check" type="checkbox" id="checkPage" title="Выбрать записи на этой странице"></th>`
+    + TABLE_COLUMNS.map(tableHeaderCell).join('') + `</tr>`;
+  $('tableHead').innerHTML = headers;
+  tableBody.innerHTML = pageRows.map(r => {
+    const id = r.id;
+    const person = fieldValue(r,'Руководитель')||fieldValue(r,'ФИО')||'—';
+    const position = fieldValue(r,'Должность руководителя')||fieldValue(r,'Должность')||'—';
+    const region = fieldValue(r,'Регион')||'—';
+    const inn = fieldValue(r,'ИНН')||'—';
+    const managerCheck = getManagerCheck(r);
+    const nameMismatch = ['name_mismatch','both_mismatch'].includes(managerCheck?.status);
+    const positionMismatch = ['position_mismatch','both_mismatch'].includes(managerCheck?.status);
+    const rowClasses = [selectedIds.has(id)?'selected':'', nameMismatch?'manager-name-mismatch':'', positionMismatch?'manager-position-mismatch':''].filter(Boolean).join(' ');
+    const check = selectedIds.has(id)?'checked':'';
+    const nameTitle = nameMismatch?`DaData: ${managerCheck.managerName||'ФИО не получено'}`:'';
+    const nameNote = nameMismatch?`<span class="manager-name-note">DaData: ${esc(managerCheck.managerName||'не указано')}</span>`:'';
+    const positionNote = positionMismatch?`<span class="manager-position-note">DaData: ${esc(managerCheck.managerPost||'не указана')}</span>`:'';
+    return `<tr class="${rowClasses}" data-id="${esc(id)}">
+      <td><input class="check row-check" type="checkbox" data-id="${esc(id)}" ${check} aria-label="Выбрать ${esc(person)}"></td>
+      <td class="clip" title="${esc(region)}"><div class="cell-main">${esc(region)}</div><div class="cell-sub">${esc(r.source||'')}</div></td>
+      <td class="clip" title="${esc(person)}${nameTitle?' · '+esc(nameTitle):''}"><div class="cell-main">${esc(person)}</div>${nameNote}<div class="cell-sub">${esc(fieldValue(r,'Фамилия И.О.'))}</div></td>
+      <td class="clip" title="${esc(position)}">${esc(position)}${positionNote}</td>
+      <td>${esc(inn)}</td>
+      <td>${managerCheckBadgeMarkup(managerCheck)}</td>
+      <td>${statusBadge(r)}</td>
+      <td><button type="button" class="btn-ghost btn-small edit-record" data-edit-id="${esc(id)}">Карточка</button></td>
+    </tr>`;
   }).join('');
-  $('tableWrap').hidden=pageRows.length===0;
-  $('emptyState').hidden=pageRows.length>0;
-  $('tableFoot').hidden=pageRows.length===0;
-  if (pageRows.length===0) $('emptyState').innerHTML='<div class="big">По заданным условиям ничего не найдено</div><div>Измените источник, регион или поисковую строку.</div>';
-  const shownStart=filtered.length?start+1:0;
-  const shownEnd=Math.min(start+PAGE_SIZE,filtered.length);
-  $('footShown').textContent=`Показано ${shownStart}–${shownEnd} из ${filtered.length}`;
-  $('pageLabel').textContent=`Страница ${pageNumber} из ${pageCount}`;
-  $('prevPage').disabled=pageNumber<=1;
-  $('nextPage').disabled=pageNumber>=pageCount;
-  $('filteredCount').textContent=String(filtered.length);
-  $('selectedCount').textContent=String(selectedIds.size);
-  $('sourceCount').textContent=`${activeSourceRecords().length.toLocaleString('ru-RU')} записей в текущем наборе`;
-  $('pageSelectionHint').textContent=`Галочка в шапке — только эта страница (${pageRows.length}).`;
-  $('selectFilteredBtn').textContent=`Выбрать все по фильтру (${filtered.length})`;
-  $('generateBtn').disabled=selectedIds.size===0 || (templateInfo.fields||[]).length===0;
-  $('generateBtn').textContent=selectedIds.size===1?'Сформировать PDF и поставить письмо в очередь':`Сформировать PDF для ${selectedIds.size} отмеченных записей и поставить в очередь`;
+  $('tableWrap').hidden = pageRows.length === 0;
+  $('emptyState').hidden = pageRows.length > 0;
+  $('tableFoot').hidden = pageRows.length === 0;
+  if (pageRows.length === 0) $('emptyState').innerHTML = '<div class="big">По заданным условиям ничего не найдено</div><div>Измените источник, регион, поиск или фильтры в шапке.</div>';
+  const page = tableState.page, pageCount = tableState.pageCount, total = tableState.total;
+  const start = (page-1)*PAGE_SIZE;
+  $('footShown').textContent = total ? `Показано ${start+1}–${Math.min(start+PAGE_SIZE, total)} из ${total.toLocaleString('ru-RU')}` : 'Ничего не найдено';
+  $('pageLabel').textContent = `Страница ${page} из ${pageCount.toLocaleString('ru-RU')}`;
+  $('prevPage').disabled = page <= 1;
+  $('nextPage').disabled = page >= pageCount;
+  $('selectedCount').textContent = String(selectedIds.size);
+  $('pageSelectionHint').textContent = `Галочка в шапке — только эта страница (${pageRows.length}).`;
+  $('selectFilteredBtn').textContent = `Выбрать все по фильтру (${total.toLocaleString('ru-RU')})`;
+  $('generateBtn').disabled = selectedIds.size===0 || (templateInfo.fields||[]).length===0;
+  $('generateBtn').textContent = selectedIds.size===1?'Сформировать PDF и поставить письмо в очередь':`Сформировать PDF для ${selectedIds.size} отмеченных записей и поставить в очередь`;
   updateManagerCheckButton();
-  const pageAll=pageRows.length>0 && pageRows.every(r=>selectedIds.has(r.id));
-  const checkPage=$('checkPage'); if(checkPage) checkPage.checked=pageAll;
+  const pageAll = pageRows.length>0 && pageRows.every(r=>selectedIds.has(r.id));
+  const checkPage=$('checkPage'); if(checkPage) checkPage.checked = pageAll;
   $('tableBody').querySelectorAll('.row-check').forEach(box=>box.addEventListener('change',()=>{
     const id=box.dataset.id;
     if(box.checked) selectedIds.add(id); else selectedIds.delete(id);
     renderTable();
   }));
   $('tableBody').querySelectorAll('.edit-record').forEach(button=>button.addEventListener('click',()=>openRecordCard(button.dataset.editId)));
-  $('tableBody').querySelectorAll('.manual-input').forEach(input=>input.addEventListener('input',()=>{
-    const id=input.dataset.recordId, field=input.dataset.manualField;
-    if(!overrides[id]) overrides[id]={};
-    overrides[id][field]=input.value;
-    input.closest('tr')?.classList.toggle('selected',selectedIds.has(id));
-  }));
-  if(checkPage) checkPage.addEventListener('change',()=>{
-    pageRows.forEach(r=>checkPage.checked?selectedIds.add(r.id):selectedIds.delete(r.id));
+  $('tableHead').querySelectorAll('[data-facet]').forEach(button=>button.addEventListener('click',event=>openFacetPopover(button.dataset.facet, button)));
+  $('tableHead').querySelectorAll('.col-resizer').forEach(node=>node.addEventListener('mousedown',startColumnResize));
+  $('checkPage')?.addEventListener('change',event=>{
+    if(event.target.checked) pageRows.forEach(r=>selectedIds.add(r.id));
+    else pageRows.forEach(r=>selectedIds.delete(r.id));
     renderTable();
-    showToast(`${checkPage.checked?'Выбраны':'Сняты'} ${pageRows.length} записей на текущей странице. Всего в выборке ${filtered.length}; для всех нажмите «Выбрать все по фильтру».`);
   });
+}
+// ---------- Фильтры в шапке ----------
+function facetLabel(column, value) {
+  if (column === 'Сверка') return ({ok:'Совпало',name_mismatch:'ФИО отличается',position_mismatch:'Должность отличается',both_mismatch:'ФИО и должность',not_found:'Не найдено',error:'Ошибка',ambiguous:'Неоднозначно'})[value]||'Не проверено';
+  if (column === 'Статус ЕГРЮЛ') return ({active:'Действует',inactive:'Не действует',archive:'Архив'})[value]||value;
+  return value || '— пусто —';
+}
+function closeFacetPopover() { $('filterPop').classList.remove('open'); }
+async function openFacetPopover(column, anchor) {
+  const pop = $('filterPop');
+  if (pop.classList.contains('open') && pop.dataset.column === column) { closeFacetPopover(); return; }
+  pop.dataset.column = column;
+  const selectedValues = Array.isArray(tableState.facets[column]) ? new Set(tableState.facets[column]) : null;
+  const values = tableState.facetsData[column] || [];
+  const render = (searchTerm) => {
+    const needle = (searchTerm||'').toLocaleLowerCase('ru');
+    const list = values.filter(v => !needle || facetLabel(column, v.value).toLocaleLowerCase('ru').includes(needle));
+    $('filterList').innerHTML = list.length ? list.map(v => `<label class="filter-opt"><input type="checkbox" data-value="${esc(v.value)}" ${selectedValues===null||selectedValues.has(v.value)?'checked':''}><span>${esc(facetLabel(column, v.value))}</span><span class="cnt">${v.count}</span></label>`).join('') : '<div class="small-muted" style="padding:6px">Ничего не найдено</div>';
+    $('filterList').querySelectorAll('input[data-value]').forEach(box=>box.addEventListener('change',()=>{
+      const all = [...$('filterList').querySelectorAll('input[data-value]')];
+      const checked = all.filter(item=>item.checked).map(item=>item.dataset.value);
+      // Ничего не отмечено — показываем пустую выборку, как в Excel.
+      tableState.facets[column] = checked.length === all.length && all.length === values.length ? null : checked;
+      if (tableState.facets[column] === null) delete tableState.facets[column];
+      closeFacetPopover();
+      loadTablePage(1);
+    }));
+  };
+  pop.innerHTML = `<input type="search" id="filterSearch" placeholder="Поиск значений…" autocomplete="off">
+    <div class="filter-list" id="filterList"></div>
+    <div class="filter-actions"><button type="button" class="chip-btn" id="filterAllBtn">Выделить все</button><button type="button" class="chip-btn" id="filterNoneBtn">Снять все</button></div>`;
+  render('');
+  $('filterSearch').addEventListener('input',event=>render(event.target.value));
+  $('filterAllBtn').addEventListener('click',()=>{ delete tableState.facets[column]; closeFacetPopover(); loadTablePage(1); });
+  $('filterNoneBtn').addEventListener('click',()=>{ tableState.facets[column] = []; closeFacetPopover(); loadTablePage(1); });
+  const rect = anchor.getBoundingClientRect();
+  pop.style.left = Math.min(window.innerWidth - 285, Math.max(8, rect.left - 240)) + 'px';
+  pop.style.top = (rect.bottom + 4) + 'px';
+  pop.classList.add('open');
+  $('filterSearch').focus();
+}
+// ---------- Ресайз столбцов ----------
+let columnResize = null;
+function startColumnResize(event) {
+  if (tableState.fit) { showToast('Сначала выключите режим «По ширине окна».','error'); return; }
+  const key = event.currentTarget.dataset.resize;
+  const th = event.currentTarget.closest('th');
+  columnResize = {key, startX: event.clientX, startWidth: th.getBoundingClientRect().width};
+  document.body.classList.add('col-resizing');
+  document.addEventListener('mousemove', onColumnResize);
+  document.addEventListener('mouseup', stopColumnResize);
+  event.preventDefault();
+}
+function onColumnResize(event) {
+  if (!columnResize) return;
+  const width = Math.max(60, Math.round(columnResize.startWidth + (event.clientX - columnResize.startX)));
+  tableState.widths[columnResize.key] = width;
+  renderColgroup();
+  const th = $('tableHead').querySelector(`th[data-col="${columnResize.key}"]`);
+  if (th) th.style.width = width + 'px';
+  const cols = $('tableColgroup').querySelectorAll('col');
+  const index = TABLE_COLUMNS.findIndex(c => c.key === columnResize.key);
+  if (cols[index+1]) cols[index+1].style.width = width + 'px';
+}
+function stopColumnResize() {
+  if (!columnResize) return;
+  columnResize = null;
+  document.body.classList.remove('col-resizing');
+  document.removeEventListener('mousemove', onColumnResize);
+  document.removeEventListener('mouseup', stopColumnResize);
+  saveTableSettings();
+}
+async function saveTableSettings() {
+  try {
+    const fd = new FormData();
+    fd.append('widths', JSON.stringify(tableState.widths));
+    fd.append('fit', tableState.fit ? '1' : '0');
+    await fetch('?action=save_table_view', {method:'POST', headers:csrfHeaders(), body:fd});
+  } catch(e) { /* настройки вида не критичны: интерфейс работает и с умолчаниями */ }
+}
+async function loadTableSettings() {
+  try {
+    const response = await fetch('?action=table_view', {cache:'no-store'});
+    if (!response.ok) return;
+    const payload = await response.json();
+    if (payload?.ok && payload.widths && typeof payload.widths === 'object') {
+      tableState.widths = payload.widths;
+      tableState.fit = Boolean(payload.fit);
+    }
+  } catch(e) { /* остаются ширины по умолчанию */ }
 }
 function populateSources() {
   const options=['<option value="all">Все наборы</option>'];
@@ -2682,6 +2837,67 @@ async function refreshQueue() {
   $('queueCount').textContent=`${reviewBatches.length} пачек на проверку · ${letters} писем`;
   $('queueCount').className='pill '+(reviewBatches.length?'warn':'ok');
   renderQueue();
+}
+function mailingStatus(task) {
+  const map={generating:['Генерируется','warn'],ready:['Готово к отправке','ok'],paused:['Генерация на паузе','warn'],failed:['Ошибка генерации','bad'],cancelled:['Отменена','']};
+  return map[task.status]||[task.status||'—',''];
+}
+function mailingBar(m,total){
+  if(!total)return '';
+  const part=Math.round(Number(m.ready||0)/total*100);
+  const done=Math.round(Number(m.sent||0)/total*100);
+  return `<div class="mailing-bar" title="Готово к отправке: ${Number(m.ready||0)} · отправлено: ${Number(m.sent||0)} из ${total}"><span class="mailing-bar-ready" style="width:${part}%"></span><span class="mailing-bar-sent" style="width:${done}%"></span></div>`;
+}
+function renderMailing(){
+  const list=$('mailingList');
+  if(!mailingTasks.length){
+    list.innerHTML='<div class="queue-empty">Задач рассылки нет. Для баз больше 300 писем создайте задачу кнопкой «Создать задачу рассылки» — документы сгенерируются в фоне, а не за один запрос.</div>';
+    $('mailingCount').textContent='Задач нет';$('mailingCount').className='pill';
+    return;
+  }
+  list.innerHTML=mailingTasks.map(task=>{
+    const m=task.metrics||{};
+    const [label,css]=mailingStatus(task);
+    const total=Number(task.plannedCount||0);
+    const errs=Number(task.errorCount||0);
+    const actions=[];
+    if(task.status==='generating')actions.push(`<button type="button" class="btn-ghost btn-small" data-mailing-op="pause" data-mailing-id="${esc(task.id)}">Пауза</button>`);
+    if(task.status==='paused'||task.status==='failed')actions.push(`<button type="button" class="btn-ghost btn-small" data-mailing-op="resume" data-mailing-id="${esc(task.id)}">Продолжить</button>`);
+    if(task.status==='generating'||task.status==='paused')actions.push(`<button type="button" class="btn-ghost btn-small" data-mailing-op="tick" data-mailing-id="${esc(task.id)}">Сгенерировать сейчас</button>`);
+    actions.push(`<button type="button" class="btn-ghost btn-small" data-mailing-op="delete" data-mailing-id="${esc(task.id)}">Удалить задачу</button>`);
+    return `<div class="mailing-task"><div class="mailing-head"><b>${esc(task.name||'Рассылка')}</b><span class="status-label ${css}">${label}</span><span class="small-muted">${esc(task.templateName||'')}</span></div>`
+      +`<div class="mailing-metrics"><span>Всего записей: <b>${total}</b></span><span>Готово писем: <b>${Number(m.ready||0)}</b></span><span>Отправлено: <b>${Number(m.sent||0)}</b></span><span>Ожидает генерации: <b>${Number(m.unresolved||0)}</b></span>${errs?`<span class="mailing-errors">Пропущено: <b>${errs}</b></span>`:''}</div>`
+      +mailingBar(m,total)
+      +(task.lastError?`<div class="small-muted mailing-lasterror">Последнее замечание: ${esc(task.lastError)}</div>`:'')
+      +`<div class="batch-review-actions">${actions.join('')}<span class="small-muted">Письма появляются в очереди пачками и отправляются по расписанию из выбранного ящика.</span></div></div>`;
+  }).join('');
+  list.querySelectorAll('[data-mailing-op]').forEach(button=>button.addEventListener('click',()=>mailingOp(button.dataset.mailingId,button.dataset.mailingOp)));
+  const active=mailingTasks.filter(task=>task.status==='generating').length;
+  const left=mailingTasks.reduce((sum,task)=>sum+Number((task.metrics||{}).unresolved||0),0);
+  $('mailingCount').textContent=active?`${active} в работе · ещё ${left} писем`:`Задач: ${mailingTasks.length}`;
+  $('mailingCount').className='pill '+(active?'warn':'ok');
+}
+async function refreshMailing(){
+  try {
+    const response=await fetch('?action=mailing_tasks',{cache:'no-store'});
+    const payload=await response.json();
+    if(!response.ok||!payload.ok)throw new Error(payload.error||'Не удалось загрузить задачи рассылки.');
+    mailingTasks=payload.tasks||[];
+    renderMailing();
+  } catch(e) {
+    $('mailingList').innerHTML=`<div class="queue-empty">${esc(e.message||'Ошибка загрузки задач.')}</div>`;
+  }
+}
+async function mailingOp(id,op){
+  const fd=new FormData();fd.append('id',id);fd.append('op',op);
+  try {
+    const labels={pause:'Генерация приостановлена.',resume:'Генерация продолжится в ближайшую минуту.',tick:'Порция сгенерирована.',delete:'Задача удалена, письма в очереди остались.'};
+    await requestJson('?action=mailing_action',{method:'POST',headers:csrfHeaders(),body:fd},120000);
+    showToast(labels[op]||'Готово.','success');
+    await Promise.all([refreshMailing(),refreshQueue()]);
+  } catch(e) {
+    showToast(e.message||'Не удалось выполнить действие.','error');
+  }
 }
 function currentQueueItem() { return queueItems.find(item=>item.id===activeQueueItemId)||null; }
 function queueItemHasHtml(item) { return Boolean(item&&String(item.bodyHtml||'').trim()); }
@@ -3386,7 +3602,7 @@ async function runManagerCheckIds(ids, askConfirmation=true) {
       completed+=Number(payload.processed||0);
       $('managerCheckProgressText').textContent=`DaData: обработано ${completed} из ${unique.length}. Запросы выполняются вручную, по пакетам.`;
       renderTable();
-      if(activeModalRecordId){const activeRecord=dataset.records.find(row=>row.id===activeModalRecordId);if(activeRecord)renderManagerCheckDetail(activeRecord);}
+      if(activeModalRecordId){const activeRecord=findRecord(activeModalRecordId);if(activeRecord)renderManagerCheckDetail(activeRecord);}
       if(payload.stop){stopReason=String(payload.stopReason||'DaData остановила пакет.');break;}
     }
     const checked=[...updatedIds].map(id=>managerChecks[id]).filter(Boolean);
@@ -3404,7 +3620,7 @@ async function runManagerCheckIds(ids, askConfirmation=true) {
     showToast(e.message||'Ошибка сверки DaData.','error');
   } finally {
     managerCheckRunning=false;$('managerCheckProgress').classList.remove('show');updateManagerCheckButton();renderTable();
-    if(activeModalRecordId){const activeRecord=dataset.records.find(row=>row.id===activeModalRecordId);if(activeRecord)renderManagerCheckDetail(activeRecord);}
+    if(activeModalRecordId){const activeRecord=findRecord(activeModalRecordId);if(activeRecord)renderManagerCheckDetail(activeRecord);}
   }
 }
 function checkSelectedManagers() {
@@ -3575,6 +3791,7 @@ async function saveDadataCards() {
     const payload=await response.json();
     if(!response.ok||!payload.ok)throw new Error(payload.error||'Не удалось сохранить карточки.');
     (payload.records||[]).forEach(record=>{
+      cacheRecords([record]);
       const index=dataset.records.findIndex(item=>item.id===record.id);
       if(index>=0)dataset.records[index]=record;
       delete overrides[record.id];
@@ -3590,37 +3807,87 @@ async function saveDadataCards() {
 
 async function init() {
   try {
+    // Метаданные (наборы, регионы, счётчики) — без самих записей.
     const response=await fetch('?action=data',{cache:'no-store'});
     if (!response.ok) throw new Error('Не удалось загрузить демо-набор.');
-    dataset=await response.json();
-    managerChecks=dataset.managerChecks||{};
+    const meta=await response.json();
+    dataset={...meta,records:[]};
+    managerChecks=meta.managerChecks||{};
     overrides={};
     populateSources();
-    $('dbBadge').textContent=`${dataset.records.length.toLocaleString('ru-RU')} записей · демо-копия`;
+    updateRegionOptions(false);
+    $('dbBadge').textContent=`${Number(meta.recordCount||0).toLocaleString('ru-RU')} записей · книга`;
     $('dbBadge').className='pill ok';
     $('emptyState').innerHTML='<div class="big">Выберите адресатов для формирования</div><div>По умолчанию показаны все наборы и регионы; начальный выбор пуст, чтобы случайно не сформировать или не отправить всю базу.</div>';
+    await loadTableSettings();
+    await loadTablePage(1);
     try { await loadTemplates(); } catch(e) { showToast(e.message||'Не удалось загрузить шаблоны.','error'); }
     try { await loadSmtpSettings(); } catch(e) { $('smtpFeedback').textContent=e.message||'Не удалось загрузить SMTP-настройки.'; }
     try { await loadLetterTemplate(); } catch(e) { $('letterFeedback').textContent=e.message||'Не удалось загрузить шаблон письма.'; }
     try { await loadDadataSettings(); } catch(e) { $('dadataFeedback').textContent=e.message||'Не удалось загрузить настройки DaData.'; }
     try { await refreshQueue(); } catch(e) { $('queueCount').textContent='Ошибка загрузки'; }
+    try { await refreshMailing(); } catch(e) { $('mailingCount').textContent='Ошибка загрузки'; }
     const reviewId=new URLSearchParams(location.search).get('review');
     if(reviewId&&queueItems.some(item=>item.id===reviewId))openQueueItem(reviewId);
-    updateMapping(); renderTable();
+    updateMapping();
   } catch(e) {
     $('dbBadge').className='pill bad'; $('dbBadge').textContent='Ошибка данных';
     $('emptyState').innerHTML=`<div class="big">Не удалось загрузить демо-данные</div><div>${esc(e.message||'Проверьте ответ сервера.')}</div>`;
     showToast(e.message||'Ошибка загрузки данных.','error');
   }
 }
-sourceSelect.addEventListener('change',()=>{pageNumber=1;updateRegionOptions(false);updateMapping();renderTable();});
-regionSelect.addEventListener('change',()=>{pageNumber=1;renderTable();});
-$('searchInput').addEventListener('input',()=>{pageNumber=1;renderTable();});
-$('selectFilteredBtn').addEventListener('click',()=>{getFilteredRecords().forEach(r=>selectedIds.add(r.id));renderTable();showToast(`Выбраны все записи по фильтру (${getFilteredRecords().length}).`);});
+sourceSelect.addEventListener('change',()=>{tableState.page=1;updateRegionOptions(false);updateMapping();loadTablePage(1);});
+regionSelect.addEventListener('change',()=>{tableState.page=1;loadTablePage(1);});
+let searchTimer=null;
+$('searchInput').addEventListener('input',()=>{
+  clearTimeout(searchTimer);
+  // Пауза 250 мс: не отправляем запрос на каждую букву.
+  searchTimer=setTimeout(()=>{tableState.page=1;loadTablePage(1);},250);
+});
+$('selectFilteredBtn').addEventListener('click',async()=>{
+  const button=$('selectFilteredBtn');
+  const old=button.textContent;
+  button.disabled=true;button.textContent='Отмечаем…';
+  try{
+    const response=await fetch(`?action=records_ids&${tableQueryParams(1).toString()}`,{cache:'no-store'});
+    if(!response.ok)throw new Error('Не удалось получить список записей по фильтру.');
+    const payload=await response.json();
+    (payload.ids||[]).forEach(id=>selectedIds.add(id));
+    renderTable();
+    showToast(`Выбраны все записи по фильтру (${Number(payload.total||0).toLocaleString('ru-RU')}).`);
+  }catch(e){
+    showToast(e.message||'Ошибка выбора по фильтру.','error');
+  }finally{
+    button.disabled=false;button.textContent=old;
+  }
+});
 $('clearSelectionBtn').addEventListener('click',()=>{selectedIds.clear();renderTable();});
-$('prevPage').addEventListener('click',()=>{if(pageNumber>1){pageNumber--;renderTable();}});
-$('nextPage').addEventListener('click',()=>{pageNumber++;renderTable();});
+$('fitColumnsBtn').addEventListener('click',()=>{
+  tableState.fit=!tableState.fit;
+  renderColgroup(); renderTable(); saveTableSettings();
+});
+$('resetColumnsBtn').addEventListener('click',()=>{
+  tableState.widths={}; tableState.fit=false;
+  renderTable(); saveTableSettings();
+  showToast('Ширины столбцов сброшены к исходным.');
+});
+$('resetFiltersBtn').addEventListener('click',()=>{
+  tableState.facets={};
+  loadTablePage(1);
+  showToast('Фильтры в шапке сняты.');
+});
+document.addEventListener('click',event=>{
+  const pop=$('filterPop');
+  if(!pop.classList.contains('open'))return;
+  if(pop.contains(event.target)||event.target.closest('[data-facet]'))return;
+  closeFacetPopover();
+});
+document.addEventListener('keydown',event=>{if(event.key==='Escape')closeFacetPopover();});
+$('prevPage').addEventListener('click',()=>{if(tableState.page>1)loadTablePage(tableState.page-1);});
+$('nextPage').addEventListener('click',()=>{if(tableState.page<tableState.pageCount)loadTablePage(tableState.page+1);});
 $('generateBtn').addEventListener('click',generate);
+$('createMailingBtn').addEventListener('click',createMailingTask);
+$('refreshMailingBtn').addEventListener('click',refreshMailing);
 $('checkManagersBtn').addEventListener('click',checkSelectedManagers);
 $('cancelManagerCheckBtn').addEventListener('click',()=>{managerCheckCancelRequested=true;$('managerCheckProgressText').textContent='Завершаем текущий пакет DaData; новые запросы больше не запускаются…';});
 $('refreshFromDadataBtn').addEventListener('click',fetchDadataForUpdate);

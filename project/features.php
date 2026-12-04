@@ -28,6 +28,15 @@ define('DOCGEN_BACKUP_IMPORT_DIR', DOCGEN_STORAGE_DIR . '/backup-imports');
 define('DOCGEN_PROGRESS_DIR', DOCGEN_STORAGE_DIR . '/progress');
 define('DOCGEN_DATA_OVERRIDE_FILE', DOCGEN_STORAGE_DIR . '/records.json');
 define('DOCGEN_DEMO_OVERRIDES_FILE', DOCGEN_STORAGE_DIR . '/demo_overrides.json');
+// index.php объявляет эти константы для страницы. cron_send.php подключает
+// только этот файл, поэтому те же значения определяются здесь с защитой от
+// повторного объявления — иначе генерация рассылок в cron упадёт.
+defined('DATA_FILE') || define('DATA_FILE', __DIR__ . '/data/records.json');
+defined('DEMO_OVERRIDES_FILE') || define('DEMO_OVERRIDES_FILE', __DIR__ . '/data/demo_overrides.json');
+defined('SAMPLE_TEMPLATE') || define('SAMPLE_TEMPLATE', __DIR__ . '/samples/letter_example.docx');
+defined('DOWNLOAD_TTL_SECONDS') || define('DOWNLOAD_TTL_SECONDS', 86400);
+defined('MAX_TEMPLATE_BYTES') || define('MAX_TEMPLATE_BYTES', 20_000_000);
+defined('MAX_ROWS_PER_RUN') || define('MAX_ROWS_PER_RUN', 300);
 define('DOCGEN_DADATA_API_URL', 'https://suggestions.dadata.ru/suggestions/api/4_1/rs/findById/party');
 define('DOCGEN_DADATA_BATCH_SIZE', 20);
 define('DOCGEN_TEMPLATE_INDEX', DOCGEN_TEMPLATES_DIR . '/index.json');
@@ -305,6 +314,16 @@ function docgenResolveTemplate(): array
         $id = 'sample-docx';
     }
     if ($id === 'sample-docx') {
+        // validateDocxPath() и SAMPLE_TEMPLATE объявлены в index.php. При прямом
+        // require этого файла (cron, тесты) берём образец сами, не падая на
+        // неопределённой функции.
+        if (!function_exists('validateDocxPath')) {
+            $samplePath = defined('SAMPLE_TEMPLATE') ? SAMPLE_TEMPLATE : __DIR__ . '/samples/letter_example.docx';
+            if (!is_file($samplePath)) {
+                throw new RuntimeException('Образец письма не найден.');
+            }
+            return ['id' => 'sample-docx', 'name' => 'Письмо-пример.docx', 'type' => 'docx', 'path' => $samplePath, 'sample' => true];
+        }
         validateDocxPath(SAMPLE_TEMPLATE);
         return ['id' => $id, 'name' => 'Письмо-пример.docx', 'type' => 'docx', 'path' => SAMPLE_TEMPLATE, 'sample' => true];
     }
@@ -2142,12 +2161,23 @@ function docgenSaveQueueItem(array $meta): void
     $id = (string) ($meta['id'] ?? '');
     $path = docgenQueuePath($id);
     docgenWriteJson($path . '/meta.json', $meta);
+    // Список перечитывается со сверки: письмо только что изменилось.
+    docgenQueueList(true);
 }
 
-function docgenQueueList(): array
+/**
+ * Все письма очереди. На 20 000 писем это 20 000 небольших файлов, поэтому
+ * список кэшируется на время одного процесса: cron за тик обращается к нему
+ * несколько раз (отправка, подсчёт пачек, прогресс рассылки).
+ */
+function docgenQueueList(bool $fresh = false): array
 {
+    static $cache = null;
+    if (!$fresh && is_array($cache)) {
+        return $cache;
+    }
     if (!is_dir(DOCGEN_QUEUE_DIR)) {
-        return [];
+        return $cache = [];
     }
     $items = [];
     foreach (scandir(DOCGEN_QUEUE_DIR) ?: [] as $id) {
@@ -2160,7 +2190,17 @@ function docgenQueueList(): array
         }
     }
     usort($items, static fn(array $a, array $b): int => strcmp((string) ($b['createdAt'] ?? ''), (string) ($a['createdAt'] ?? '')));
-    return array_slice($items, 0, 500);
+    return $cache = $items;
+}
+
+/**
+ * Свежая часть очереди для интерфейса. Отправка и подсчёты берут полный
+ * список, но браузеру незачем получать 20 000 meta.json сразу: в таблице
+ * очереди всё равно видно только последние письма.
+ */
+function docgenQueueRecent(int $limit = 500): array
+{
+    return array_slice(docgenQueueList(), 0, max(1, $limit));
 }
 
 function docgenBatchPath(string $id): string
@@ -2221,6 +2261,23 @@ function docgenPersistBatch(array $batch): void
         return;
     }
     docgenSaveBatch($batch);
+}
+
+/**
+ * Удаляет PDF и DOCX отправленного письма. meta.json остаётся: журнал
+ * должен помнить, что и когда ушло. Возвращает true, только если файлов
+ * действительно не осталось.
+ */
+function docgenCleanupSentFiles(string $dir): bool
+{
+    $ok = true;
+    foreach (['document.pdf', 'document.docx'] as $name) {
+        $path = $dir . '/' . $name;
+        if (is_file($path) && !@unlink($path)) {
+            $ok = false;
+        }
+    }
+    return $ok;
 }
 
 function docgenRemoveTree(string $path): void
@@ -3060,40 +3117,21 @@ function docgenGenerate(): never
             continue;
         }
         $record = $byId[$id];
-        $fields = baseFields($record);
-        $rowOverrides = isset($overrides[$id]) && is_array($overrides[$id]) ? $overrides[$id] : [];
-        $fields = array_merge($fields, $rowOverrides);
-        // The manual letter name is optional: an empty value falls back to the
-        // organization name from the book. Never infer it from DaData.
-        $fields['Полное наименование'] = docgenManualFullName($fields);
-        $cardLabel = trim((string) ($fields['Наименование (ЕГРЮЛ/лист)'] ?? $fields['ФИО'] ?? $fields['Руководитель'] ?? $id));
-        if ((string) ($fields['Регион'] ?? '') !== '') {
-            $cardLabel = (string) $fields['Регион'] . ' · ' . $cardLabel;
-        }
-        $progress('documents', $processed, 'Карточка ' . $processed . '/' . $totalSteps . ' — подготовка документа', $cardLabel);
-        $values = [];
-        $missing = [];
-        foreach ($requiredFields as $fieldName) {
-            $value = $fields[$fieldName] ?? '';
-            if (!is_scalar($value) || trim((string) $value) === '') {
-                $missing[] = $fieldName;
-            } else {
-                $values[$fieldName] = trim((string) $value);
-            }
-        }
-        if ($missing) {
-            $errors[] = ['id' => $id, 'region' => (string) ($fields['Регион'] ?? ''), 'reason' => 'Не заполнены поля: ' . implode(', ', $missing)];
-            continue;
-        }
         $sourceNumber++;
         $extension = $template['type'] === 'docx' ? 'docx' : 'html';
         $sourcePath = $sourceDir . '/doc_' . str_pad((string) $sourceNumber, 4, '0', STR_PAD_LEFT) . '.' . $extension;
         try {
-            docgenBuildDocumentSource($template, $templateInfo, $values, $sourcePath);
-            $fields['__resolvedValues'] = $values;
+            $fields = docgenPrepareDocument($record, $template, $templateInfo, $requiredFields, $overrides, $sourcePath);
+            $cardLabel = trim((string) ($fields['Наименование (ЕГРЮЛ/лист)'] ?? $fields['ФИО'] ?? $fields['Руководитель'] ?? $id));
+            if ((string) ($fields['Регион'] ?? '') !== '') {
+                $cardLabel = (string) $fields['Регион'] . ' · ' . $cardLabel;
+            }
+            $progress('documents', $processed, 'Карточка ' . $processed . '/' . $totalSteps . ' — документ готов', $cardLabel);
             $prepared[] = ['id' => $id, 'record' => $record, 'fields' => $fields, 'sourcePath' => $sourcePath, 'number' => $sourceNumber];
+        } catch (InvalidArgumentException $e) {
+            $errors[] = ['id' => $id, 'region' => (string) (baseFields($record)['Регион'] ?? ''), 'reason' => $e->getMessage()];
         } catch (Throwable $e) {
-            $errors[] = ['id' => $id, 'region' => (string) ($fields['Регион'] ?? ''), 'reason' => 'Ошибка генерации документа: ' . $e->getMessage()];
+            $errors[] = ['id' => $id, 'region' => (string) (baseFields($record)['Регион'] ?? ''), 'reason' => 'Ошибка генерации документа: ' . $e->getMessage()];
         }
     }
     if (!$prepared) {
@@ -3118,34 +3156,6 @@ function docgenGenerate(): never
         }
     }
 
-    // Ящик здесь не выбирается: очередь формируется без отправителя, а ящик
-    // оператор назначает на этапе проверки пачки (docgenReviewBatch).
-    // One template = document + its own letter layout (HTML design, recipients,
-    // name, subject, text). Templates without a saved copy use common defaults.
-    $letterTemplateId = (string) ($template['id'] ?? '');
-    if ($letterTemplateId === '__upload__' || $letterTemplateId === 'sample-docx') {
-        $letterTemplateId = '';
-    }
-    $letter = docgenTemplateLetterSettings($letterTemplateId);
-    // A one-off DOCX has no saved template yet: the design typed in this window
-    // must still reach its letters instead of being silently replaced.
-    if ($letterTemplateId === '' && (string) ($template['id'] ?? '') === '__upload__') {
-        $draft = json_decode((string) ($_POST['letterDraft'] ?? ''), true);
-        if (is_array($draft)) {
-            $fields = [];
-            foreach (['filenamePattern', 'toPattern', 'ccPattern', 'subjectPattern', 'bodyPattern', 'htmlPattern', 'htmlTextPattern'] as $key) {
-                if (isset($draft[$key]) && is_scalar($draft[$key])) {
-                    $fields[$key] = (string) $draft[$key];
-                }
-            }
-            if ($fields) {
-                $letter = array_merge($letter, $fields, ['own' => false]);
-                if (trim((string) ($letter['subjectPattern'] ?? '')) === '') {
-                    $letter['subjectPattern'] = (string) docgenLetterTemplateDefaults()['subjectPattern'];
-                }
-            }
-        }
-    }
     $batchId = bin2hex(random_bytes(16));
     docgenEnsureDir(docgenBatchPath($batchId));
     $sourceNames = [];
@@ -3166,127 +3176,25 @@ function docgenGenerate(): never
         sendJson(['ok' => false, 'error' => 'Не удалось собрать ZIP с документами.'], 500);
     }
     $usedArchiveNames = [];
+    // Настройки письма (тема, получатели, дизайн) общие для всей пачки.
+    [$letter, $letterTemplateId] = docgenLetterForTemplate($template);
     $queuedStep = 0;
-    $progress('queue', 0, 'Собираем письма в очередь и ZIP…');
     foreach ($prepared as $item) {
         $queuedStep++;
         $sourcePath = $item['sourcePath'];
         $pdfPath = $pdfDir . '/' . pathinfo($sourcePath, PATHINFO_FILENAME) . '.pdf';
-        $fields = $item['fields'];
-        $values = $fields['__resolvedValues'];
-        unset($fields['__resolvedValues']);
-        $region = (string) ($fields['Регион'] ?? 'Без региона');
-        $person = (string) ($fields['Фамилия И.О.'] ?? $fields['ФИО'] ?? $fields['Руководитель'] ?? 'Адресат');
-        $progress('queue', $queuedStep, 'Очередь ' . $queuedStep . '/' . $totalSteps . ' — ' . $region, $region . ' · ' . $person);
-        $inn = (string) ($fields['ИНН'] ?? '');
-        $emailValues = array_merge($fields, $values);
-        $templateBaseName = docgenTemplateBaseName((string) $template['name']);
-        $emailValues['Наименование файла'] = $templateBaseName;
-        $emailValues['наименование файла'] = $templateBaseName;
-        $filenamePattern = docgenReplaceCodes((string) $letter['filenamePattern'], $emailValues);
-        $filenamePattern = trim((string) (preg_replace('/\s+[—–-]\s*$/u', '', trim($filenamePattern)) ?? $filenamePattern));
-        $baseName = $filenamePattern !== ''
-            ? safeFilename($filenamePattern)
-            : safeFilename($region . ' — ' . $person . ($inn !== '' ? ' — ' . $inn : ' — ' . $item['id']));
-        if (is_file($pdfPath) && filesize($pdfPath) > 0) {
-            $queueId = bin2hex(random_bytes(16));
-            $queuePath = DOCGEN_QUEUE_DIR . '/' . $queueId;
-            try {
-                docgenEnsureDir($queuePath);
-                if (!copy($pdfPath, $queuePath . '/document.pdf')) {
-                    throw new RuntimeException('Не удалось сохранить PDF в очереди.');
-                }
-                $hasDocx = $template['type'] === 'docx' && is_file($sourcePath);
-                if ($hasDocx && !copy($sourcePath, $queuePath . '/document.docx')) {
-                    throw new RuntimeException('Не удалось сохранить DOCX в очереди.');
-                }
-                $toPattern = trim((string) $letter['toPattern']);
-                $ccPattern = trim((string) $letter['ccPattern']);
-                $toSource = $toPattern !== '' ? docgenReplaceCodes($toPattern, $emailValues) : (string) ($fields['Основной email'] ?? '');
-                $ccSource = $ccPattern !== '' ? docgenReplaceCodes($ccPattern, $emailValues) : (string) ($fields['Доп./старые email'] ?? '');
-                $to = docgenEmailAddresses($toSource);
-                $cc = docgenEmailAddresses($ccSource);
-                $toKeys = array_fill_keys(array_map(static fn(string $email): string => mb_strtolower($email, 'UTF-8'), $to), true);
-                $cc = array_values(array_filter($cc, static fn(string $email): bool => !isset($toKeys[mb_strtolower($email, 'UTF-8')])));
-                $subject = docgenReplaceCodes((string) $letter['subjectPattern'], $emailValues);
-                // Bodies for multipart/alternative: plain text first, then the
-                // HTML design (when set) as the rich alternative.
-                $body = docgenReplaceCodes(docgenLetterTextAlternative($letter), $emailValues);
-                $bodyHtml = '';
-                if (trim((string) ($letter['htmlPattern'] ?? '')) !== '') {
-                    $bodyHtml = docgenReplaceCodes((string) $letter['htmlPattern'], $emailValues);
-                    docgenValidateLetterHtml($bodyHtml, $emailValues);
-                    if (trim($body) === '') {
-                        $body = trim(docgenLetterHtmlToText($bodyHtml));
-                    }
-                }
-                if (trim($body) === '' && $bodyHtml === '') {
-                    throw new RuntimeException('Письмо пустое: заполните текст письма или HTML-дизайн.');
-                }
-                // A generated-only text part still works, but the operator must see it.
-                $htmlFallback = $bodyHtml !== ''
-                    && trim((string) ($letter['bodyPattern'] ?? '')) === ''
-                    && trim((string) ($letter['htmlTextPattern'] ?? '')) === '';
-                $meta = [
-                    'id' => $queueId,
-                    'batchId' => $batchId,
-                    'recordId' => $item['id'],
-                    'region' => $region,
-                    'recipientName' => (string) ($fields['ФИО'] ?? $fields['Руководитель'] ?? ''),
-                    'position' => (string) ($fields['Должность'] ?? $fields['Должность руководителя'] ?? ''),
-                    'templateName' => (string) $template['name'],
-                    'smtpAccountId' => '',
-                    'smtpAccountLabel' => '',
-                    'filename' => $baseName,
-                    'to' => implode('; ', $to),
-                    'cc' => implode('; ', $cc),
-                    'sourcePrimaryEmail' => (string) ($fields['Основной email'] ?? ''),
-                    'sourceAdditionalEmails' => (string) ($fields['Доп./старые email'] ?? ''),
-                    'subject' => trim(preg_replace('/[\r\n]+/u', ' ', $subject) ?? $subject),
-                    'body' => $body,
-                    'bodyHtml' => $bodyHtml,
-                    'htmlFallback' => $htmlFallback,
-                    'templateId' => (string) ($template['id'] ?? ''),
-                    'letterTemplateId' => $letterTemplateId,
-                    'hasDocx' => $hasDocx,
-                    'status' => 'queued',
-                    'lastError' => count($to) ? '' : 'В исходной записи не найден корректный основной email. Заполните получателя перед отправкой.',
-                    'createdAt' => date(DATE_ATOM),
-                    'sentAt' => null,
-                    'reviewedAt' => null,
-                ];
-                docgenSaveQueueItem($meta);
-                $queueCreated++;
-                if ($batchSubject === '') {
-                    $batchSubject = trim((string) ($meta['subject'] ?? ''));
-                }
-            } catch (Throwable $e) {
-                cleanupTree($queuePath);
-                $errors[] = ['id' => $item['id'], 'region' => $region, 'reason' => 'Не удалось добавить письмо в очередь: ' . $e->getMessage()];
+        $region = (string) ($item['fields']['Регион'] ?? '');
+        $progress('queue', $queuedStep, 'Очередь ' . $queuedStep . '/' . $totalSteps . ' — ' . $region, (string) ($item['id'] ?? ''));
+        try {
+            $queued = docgenQueueLetter($item, $template, $letter, $letterTemplateId, $pdfPath, $batchId);
+            $queueCreated++;
+            if ($batchSubject === '') {
+                $batchSubject = trim((string) (docgenReadQueueItem($queued['id'])['subject'] ?? ''));
             }
-            $zipName = $baseName . '.pdf';
-            if (isset($usedArchiveNames[$zipName])) {
-                $zipName = safeFilename($region . ' — ' . $person . ' — ' . $item['id']) . '.pdf';
-            }
-            $usedArchiveNames[$zipName] = true;
-            $archive->addFile($pdfPath, $zipName);
-            if ($template['type'] === 'docx' && is_file($sourcePath)) {
-                $docxName = pathinfo($zipName, PATHINFO_FILENAME) . '.docx';
-                if (isset($usedArchiveNames[$docxName])) {
-                    $docxName = safeFilename($region . ' — ' . $person . ' — ' . $item['id']) . '.docx';
-                }
-                $usedArchiveNames[$docxName] = true;
-                $archive->addFile($sourcePath, $docxName);
-            }
+            docgenAddToArchive($archive, $usedArchiveNames, $queued, $template);
             $downloadedDocuments++;
-        } elseif ($template['type'] === 'docx' && is_file($sourcePath)) {
-            // Preserve the DOCX output even if LibreOffice could not create its PDF.
-            $docxName = $baseName . '.docx';
-            if (isset($usedArchiveNames[$docxName])) {
-                $docxName = safeFilename($region . ' — ' . $person . ' — ' . $item['id']) . '.docx';
-            }
-            $usedArchiveNames[$docxName] = true;
-            $archive->addFile($sourcePath, $docxName);
+        } catch (Throwable $e) {
+            $errors[] = ['id' => $item['id'], 'region' => $region, 'reason' => $e->getMessage()];
         }
     }
     if ($errors) {
@@ -3359,6 +3267,220 @@ function docgenGenerate(): never
         'queueUrl' => '#emailQueue',
     ]);
 }
+
+/**
+ * Настройки письма для шаблона: тема, получатели, текст и HTML-дизайн.
+ * Один шаблон = документ + его собственное оформление письма. Шаблон без
+ * сохранённой копии берёт общие значения. Одноразовый DOCX без сохранённого
+ * шаблона всё равно должен получить дизайн, набранный в этом окне.
+ */
+function docgenLetterForTemplate(array $template): array
+{
+    $letterTemplateId = (string) ($template['id'] ?? '');
+    if ($letterTemplateId === '__upload__' || $letterTemplateId === 'sample-docx') {
+        $letterTemplateId = '';
+    }
+    $letter = docgenTemplateLetterSettings($letterTemplateId);
+    if ($letterTemplateId === '' && (string) ($template['id'] ?? '') === '__upload__') {
+        $draft = json_decode((string) ($_POST['letterDraft'] ?? '{}'), true);
+        if (is_array($draft)) {
+            $fields = [];
+            foreach (['filenamePattern', 'toPattern', 'ccPattern', 'subjectPattern', 'bodyPattern', 'htmlPattern', 'htmlTextPattern'] as $key) {
+                if (isset($draft[$key]) && is_scalar($draft[$key])) {
+                    $fields[$key] = (string) $draft[$key];
+                }
+            }
+            if ($fields) {
+                $letter = array_merge($letter, $fields, ['own' => false]);
+                if (trim((string) ($letter['subjectPattern'] ?? '')) === '') {
+                    $letter['subjectPattern'] = (string) docgenLetterTemplateDefaults()['subjectPattern'];
+                }
+            }
+        }
+    }
+    return [$letter, $letterTemplateId];
+}
+
+/**
+ * Готовит документ по одной карточке: проверяет обязательные поля и собирает
+ * исходник (DOCX/HTML) с подставленными значениями. Общая часть для разовой
+ * генерации из браузера и для фоновой задачи рассылки.
+ */
+function docgenPrepareDocument(array $record, array $template, array $templateInfo, array $requiredFields, array $overrides, string $sourcePath): array
+{
+    $id = (string) ($record['id'] ?? '');
+    $fields = baseFields($record);
+    $rowOverrides = isset($overrides[$id]) && is_array($overrides[$id]) ? $overrides[$id] : [];
+    $fields = array_merge($fields, $rowOverrides);
+    // Ручное название письма необязательно: пустое значение откатывается к
+    // названию организации из книги. Никогда не выводим его из DaData.
+    $fields['Полное наименование'] = docgenManualFullName($fields);
+    $missing = [];
+    $values = [];
+    foreach ($requiredFields as $fieldName) {
+        $value = $fields[$fieldName] ?? '';
+        if (!is_scalar($value) || trim((string) $value) === '') {
+            $missing[] = $fieldName;
+        } else {
+            $values[$fieldName] = trim((string) $value);
+        }
+    }
+    if ($missing) {
+        throw new InvalidArgumentException('Не заполнены поля: ' . implode(', ', $missing));
+    }
+    docgenBuildDocumentSource($template, $templateInfo, $values, $sourcePath);
+    $fields['__resolvedValues'] = $values;
+    return $fields;
+}
+
+/**
+ * Ставит одно письмо в очередь: копирует готовый PDF (и DOCX) в папку письма
+ * и записывает meta.json. Вынесено из docgenGenerate(), чтобы одинаково
+ * работать и для разовой генерации, и для фонового воркера.
+ */
+/**
+ * Ставит одно письмо в очередь: копирует готовый PDF (и DOCX) в папку письма
+ * и записывает meta.json. Вынесено из docgenGenerate(), чтобы одинаково
+ * работать и для разовой генерации, и для фонового воркера.
+ *
+ * Возвращает сведения о письме, нужные вызывающему коду: id для проверки
+ * пачки и имя файла для ZIP с документами.
+ */
+function docgenQueueLetter(array $item, array $template, array $letter, string $letterTemplateId, string $pdfPath, string $batchId): array
+{
+    $sourcePath = (string) ($item['sourcePath'] ?? '');
+    if (!is_file($pdfPath) || filesize($pdfPath) === 0) {
+        throw new RuntimeException('Не удалось сформировать PDF.');
+    }
+    $queueId = bin2hex(random_bytes(16));
+    $queuePath = DOCGEN_QUEUE_DIR . '/' . $queueId;
+    docgenEnsureDir($queuePath);
+    try {
+        if (!copy($pdfPath, $queuePath . '/document.pdf')) {
+            throw new RuntimeException('Не удалось сохранить PDF в очереди.');
+        }
+        $hasDocx = $template['type'] === 'docx' && is_file($sourcePath);
+        if ($hasDocx && !copy($sourcePath, $queuePath . '/document.docx')) {
+            throw new RuntimeException('Не удалось сохранить DOCX в очереди.');
+        }
+
+        $fields = $item['fields'];
+        $values = $fields['__resolvedValues'] ?? [];
+        unset($fields['__resolvedValues']);
+        $region = (string) ($fields['Регион'] ?? 'Без региона');
+        $person = (string) ($fields['Фамилия И.О.'] ?? $fields['ФИО'] ?? $fields['Руководитель'] ?? 'Адресат');
+        $inn = (string) ($fields['ИНН'] ?? '');
+        $emailValues = array_merge($fields, $values);
+        $templateBaseName = docgenTemplateBaseName((string) $template['name']);
+        $emailValues['Наименование файла'] = $templateBaseName;
+        $emailValues['наименование файла'] = $templateBaseName;
+        $filenamePattern = docgenReplaceCodes((string) $letter['filenamePattern'], $emailValues);
+        $filenamePattern = trim((string) (preg_replace('/\s+[—–-]\s*$/u', '', trim($filenamePattern)) ?? $filenamePattern));
+        $baseName = $filenamePattern !== ''
+            ? safeFilename($filenamePattern)
+            : safeFilename($region . ' — ' . $person . ($inn !== '' ? ' — ' . $inn : ' — ' . $item['id']));
+
+        $toPattern = trim((string) $letter['toPattern']);
+        $ccPattern = trim((string) $letter['ccPattern']);
+        $toSource = $toPattern !== '' ? docgenReplaceCodes($toPattern, $emailValues) : (string) ($fields['Основной email'] ?? '');
+        $ccSource = $ccPattern !== '' ? docgenReplaceCodes($ccPattern, $emailValues) : (string) ($fields['Доп./старые email'] ?? '');
+        $to = docgenEmailAddresses($toSource);
+        $cc = docgenEmailAddresses($ccSource);
+        $toKeys = array_fill_keys(array_map(static fn(string $email): string => mb_strtolower($email, 'UTF-8'), $to), true);
+        $cc = array_values(array_filter($cc, static fn(string $email): bool => !isset($toKeys[mb_strtolower($email, 'UTF-8')])));
+        $subject = docgenReplaceCodes((string) $letter['subjectPattern'], $emailValues);
+        // Bodies for multipart/alternative: plain text first, then the
+        // HTML design (when set) as the rich alternative.
+        $body = docgenReplaceCodes(docgenLetterTextAlternative($letter), $emailValues);
+        $bodyHtml = '';
+        if (trim((string) ($letter['htmlPattern'] ?? '')) !== '') {
+            $bodyHtml = docgenReplaceCodes((string) $letter['htmlPattern'], $emailValues);
+            docgenValidateLetterHtml($bodyHtml, $emailValues);
+            if (trim($body) === '') {
+                $body = trim(docgenLetterHtmlToText($bodyHtml));
+            }
+        }
+        if (trim($body) === '' && $bodyHtml === '') {
+            throw new RuntimeException('Письмо пустое: заполните текст письма или HTML-дизайн.');
+        }
+        // A generated-only text part still works, but the operator must see it.
+        $htmlFallback = $bodyHtml !== ''
+            && trim((string) ($letter['bodyPattern'] ?? '')) === ''
+            && trim((string) ($letter['htmlTextPattern'] ?? '')) === '';
+        $meta = [
+            'id' => $queueId,
+            'batchId' => $batchId,
+            'recordId' => $item['id'],
+            'region' => $region,
+            'recipientName' => (string) ($fields['ФИО'] ?? $fields['Руководитель'] ?? ''),
+            'position' => (string) ($fields['Должность'] ?? $fields['Должность руководителя'] ?? ''),
+            'templateName' => (string) $template['name'],
+            'smtpAccountId' => '',
+            'smtpAccountLabel' => '',
+            'filename' => $baseName,
+            'to' => implode('; ', $to),
+            'cc' => implode('; ', $cc),
+            'sourcePrimaryEmail' => (string) ($fields['Основной email'] ?? ''),
+            'sourceAdditionalEmails' => (string) ($fields['Доп./старые email'] ?? ''),
+            'subject' => trim(preg_replace('/[\r\n]+/u', ' ', $subject) ?? $subject),
+            'body' => $body,
+            'bodyHtml' => $bodyHtml,
+            'htmlFallback' => $htmlFallback,
+            'templateId' => (string) ($template['id'] ?? ''),
+            'letterTemplateId' => $letterTemplateId,
+            'hasDocx' => $hasDocx,
+            'status' => 'queued',
+            'lastError' => count($to) ? '' : 'В исходной записи не найден корректный основной email. Заполните получателя перед отправкой.',
+            'createdAt' => date(DATE_ATOM),
+            'sentAt' => null,
+            'reviewedAt' => null,
+        ];
+        docgenSaveQueueItem($meta);
+        return [
+            'id' => $queueId,
+            'pdfPath' => $pdfPath,
+            'sourcePath' => $sourcePath,
+            'baseName' => $baseName,
+            'region' => $region,
+            'person' => $person,
+            'recordId' => (string) ($item['id'] ?? ''),
+            'subject' => (string) ($meta['subject'] ?? ''),
+        ];
+    } catch (Throwable $e) {
+        cleanupTree($queuePath);
+        throw new RuntimeException($e->getMessage(), 0, $e);
+    }
+}
+
+
+/**
+ * Кладёт PDF (и DOCX) письма в ZIP «Пакет документов». Имена разводятся,
+ * если у двух адресатов совпало название файла.
+ */
+function docgenAddToArchive(ZipArchive $archive, array &$usedNames, array $queued, array $template): void
+{
+    $region = (string) ($queued['region'] ?? '');
+    $person = (string) ($queued['person'] ?? '');
+    $recordId = (string) ($queued['recordId'] ?? '');
+    $baseName = (string) ($queued['baseName'] ?? '');
+    $pdfPath = (string) ($queued['pdfPath'] ?? '');
+    $sourcePath = (string) ($queued['sourcePath'] ?? '');
+    $zipName = $baseName . '.pdf';
+    if (isset($usedNames[$zipName])) {
+        $zipName = safeFilename($region . ' — ' . $person . ' — ' . $recordId) . '.pdf';
+    }
+    $usedNames[$zipName] = true;
+    $archive->addFile($pdfPath, $zipName);
+    if (($template['type'] ?? '') === 'docx' && is_file($sourcePath)) {
+        $docxName = pathinfo($zipName, PATHINFO_FILENAME) . '.docx';
+        if (isset($usedNames[$docxName])) {
+            $docxName = safeFilename($region . ' — ' . $person . ' — ' . $recordId) . '.docx';
+        }
+        $usedNames[$docxName] = true;
+        $archive->addFile($sourcePath, $docxName);
+    }
+}
+
 
 function docgenSaveTemplate(): never
 {
@@ -4554,6 +4676,9 @@ function docgenDeliverPreparedItem(array $meta, string $dir, string $pdfPath, ar
         $current['sentAt'] = date(DATE_ATOM);
         $current['lastError'] = '';
         $current['reviewedAt'] = date(DATE_ATOM);
+        // Файлы отправленного письма больше не нужны: на 20 000 писем это
+        // несколько гигабайт. meta.json остаётся как запись в журнале.
+        $current['filesCleaned'] = docgenCleanupSentFiles($dir);
         docgenSaveQueueItem($current);
         // Manual and scheduled letters share the provider quota, so both are
         // counted against the mailbox daily cap.
@@ -5135,8 +5260,8 @@ function docgenCronSend(?string $accountId = null, bool $spawnWorkers = false): 
 
 function docgenDispatch(string $action): void
 {
-    $postActions = ['template_excluded', 'save_template', 'rename_template', 'copy_template', 'replace_template_file', 'delete_template', 'analyze', 'generate', 'save_smtp_settings', 'add_smtp_account', 'delete_smtp_account', 'save_letter_template', 'test_smtp', 'save_dadata_settings', 'check_managers', 'dadata_fetch', 'save_records_bulk', 'update_queue_item', 'send_queue_item', 'review_batch', 'cancel_batch', 'retry_batch', 'pause_batch', 'resume_batch', 'delete_batch', 'move_batch', 'save_mailing_settings', 'preview_excel_import', 'commit_excel_import', 'export_excel', 'add_table_column', 'add_table_section', 'backup_export', 'backup_preview', 'backup_import'];
-    $getActions = ['templates', 'template_content', 'smtp_settings', 'letter_template', 'mailing_settings', 'dadata_settings', 'queue', 'queue_file', 'download', 'generate_progress'];
+    $postActions = ['save_table_view', 'template_excluded', 'save_template', 'rename_template', 'copy_template', 'replace_template_file', 'delete_template', 'analyze', 'generate', 'save_smtp_settings', 'add_smtp_account', 'delete_smtp_account', 'save_letter_template', 'test_smtp', 'save_dadata_settings', 'check_managers', 'dadata_fetch', 'save_records_bulk', 'update_queue_item', 'send_queue_item', 'mailing_create', 'mailing_action', 'review_batch', 'cancel_batch', 'retry_batch', 'pause_batch', 'resume_batch', 'delete_batch', 'move_batch', 'save_mailing_settings', 'preview_excel_import', 'commit_excel_import', 'export_excel', 'add_table_column', 'add_table_section', 'backup_export', 'backup_preview', 'backup_import'];
+    $getActions = ['templates', 'template_content', 'smtp_settings', 'letter_template', 'mailing_settings', 'dadata_settings', 'queue', 'queue_file', 'download', 'generate_progress', 'records', 'records_ids', 'record', 'table_view', 'mailing_tasks', 'mailing_task'];
     $method = (string) ($_SERVER['REQUEST_METHOD'] ?? 'GET');
     if (in_array($action, $postActions, true) && $method !== 'POST') {
         sendJson(['ok' => false, 'error' => 'Для этого действия используйте POST.'], 405);
@@ -5145,6 +5270,20 @@ function docgenDispatch(string $action): void
         sendJson(['ok' => false, 'error' => 'Для этого действия используйте GET.'], 405);
     }
     switch ($action) {
+        case 'mailing_tasks':
+            docgenMailingTasksAction();
+        case 'mailing_task':
+            docgenMailingTaskAction();
+        case 'table_view':
+            sendJson(['ok' => true] + docgenTableView());
+        case 'save_table_view':
+            docgenSaveTableView();
+        case 'record':
+            docgenRecordById((string) ($_GET['id'] ?? ''));
+        case 'records':
+            docgenRecordsPage();
+        case 'records_ids':
+            docgenRecordsIds();
         case 'templates':
             sendJson(['ok' => true, 'templates' => docgenTemplateList()]);
         case 'save_template':
@@ -5228,13 +5367,17 @@ function docgenDispatch(string $action): void
         case 'add_table_section':
             docgenAddTableSection();
         case 'queue':
-            sendJson(['ok' => true, 'items' => docgenQueueList(), 'batches' => docgenBatchList()]);
+            sendJson(['ok' => true, 'items' => docgenQueueRecent(), 'batches' => docgenBatchList()]);
         case 'queue_file':
             docgenQueueFile();
         case 'update_queue_item':
             docgenUpdateQueueItem();
         case 'send_queue_item':
             docgenSendQueueItem();
+        case 'mailing_create':
+            docgenMailingCreateAction();
+        case 'mailing_action':
+            docgenMailingAction();
         case 'review_batch':
             docgenReviewBatch();
         case 'change_batch_account':
@@ -5259,4 +5402,181 @@ function docgenDispatch(string $action): void
     }
 }
 
-?>
+/**
+ * Доступ к книге записей и разбор DOCX.
+ *
+ * Эти функции раньше жили в index.php — рядом с HTML-страницей. Фоновой
+ * генерации рассылок и cron-отправке они нужны без браузера, а index.php
+ * в CLI не подключается, поэтому переехали сюда: features.php грузится и
+ * веб-страницей, и cron_send.php.
+ */
+
+function loadJsonFile(string $path, array $fallback = []): array
+{
+    if (!is_file($path)) {
+        return $fallback;
+    }
+    $decoded = json_decode((string) file_get_contents($path), true);
+    return is_array($decoded) ? $decoded : $fallback;
+}
+
+function loadDataset(): array
+{
+    // A restored database lives in private storage and takes precedence over
+    // the read-only book shipped with the application.
+    $source = is_file(DOCGEN_DATA_OVERRIDE_FILE) ? DOCGEN_DATA_OVERRIDE_FILE : DATA_FILE;
+    return docgenMergeUserTableData(loadJsonFile($source, ['origin' => '', 'sheets' => [], 'records' => []]));
+}
+
+function baseFields(array $record): array
+{
+    static $manualValues = null;
+    static $savedEdits = null;
+    static $customColumns = null;
+    if ($manualValues === null) {
+        $manualValues = loadDemoOverrides();
+    }
+    if ($savedEdits === null) {
+        $savedEdits = loadRecordEdits();
+    }
+    $fields = recordFields($record);
+    $id = (string) ($record['id'] ?? '');
+    $manual = $manualValues[$id] ?? [];
+    if (is_array($manual)) {
+        foreach ($manual as $name => $value) {
+            if (!array_key_exists($name, $fields)) {
+                $fields[$name] = $value;
+            }
+        }
+    }
+    $edits = $savedEdits[$id] ?? [];
+    if (is_array($edits)) {
+        foreach ($edits as $name => $value) {
+            $fields[$name] = $value;
+        }
+    }
+    if ($customColumns === null) {
+        $customColumns = docgenTableData()['columns'];
+    }
+    foreach ($customColumns as $column) {
+        if (!array_key_exists($column, $fields)) {
+            $fields[$column] = '';
+        }
+    }
+    return $fields;
+}
+
+function scanDocxVariables(string $path): array
+{
+    $zip = new ZipArchive();
+    $opened = $zip->open($path);
+    if ($opened !== true || $zip->locateName('word/document.xml') === false) {
+        if ($opened === true) {
+            $zip->close();
+        }
+        throw new RuntimeException('Файл не похож на корректный DOCX-шаблон.');
+    }
+
+    $variables = [];
+    $hasLegacy = false;
+    $hasPhpWord = false;
+    $wordNs = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+
+    for ($i = 0; $i < $zip->numFiles; $i++) {
+        $name = $zip->getNameIndex($i);
+        if (!is_string($name) || !preg_match('#^word/(document|header\d+|footer\d+|footnotes|endnotes)\.xml$#', $name)) {
+            continue;
+        }
+        $xml = $zip->getFromName($name);
+        if (!is_string($xml) || $xml === '') {
+            continue;
+        }
+        $dom = new DOMDocument();
+        $dom->preserveWhiteSpace = true;
+        $dom->formatOutput = false;
+        if (!@$dom->loadXML($xml, LIBXML_NONET | LIBXML_NOWARNING | LIBXML_NOERROR)) {
+            continue;
+        }
+        $xpath = new DOMXPath($dom);
+        $xpath->registerNamespace('w', $wordNs);
+        foreach ($xpath->query('//w:p') as $paragraph) {
+            $text = '';
+            foreach ($xpath->query('.//w:t', $paragraph) as $textNode) {
+                $text .= $textNode->textContent;
+            }
+            if ($text === '') {
+                continue;
+            }
+            if (preg_match_all('/\$\{([^{}]+)\}/u', $text, $matches)) {
+                $hasPhpWord = true;
+                foreach ($matches[1] as $variable) {
+                    $variable = trim($variable);
+                    if ($variable !== '' && !isUuidLike($variable)) {
+                        $variables[$variable] = true;
+                    }
+                }
+            }
+            if (preg_match_all('/(?<!\$)\{([^{}]+)\}/u', $text, $matches)) {
+                foreach ($matches[1] as $variable) {
+                    $variable = trim($variable);
+                    if ($variable !== '' && !isUuidLike($variable)) {
+                        $hasLegacy = true;
+                        $variables[$variable] = true;
+                    }
+                }
+            }
+        }
+    }
+    $zip->close();
+
+    $names = array_keys($variables);
+    return [
+        'fields' => $names,
+        'syntax' => $hasLegacy && $hasPhpWord ? 'mixed' : ($hasLegacy ? 'filldocuments' : ($hasPhpWord ? 'phpword' : 'none')),
+        'syntaxLabel' => $hasLegacy && $hasPhpWord ? 'Смешанный формат' : ($hasLegacy ? 'FillDocuments {поле}' : ($hasPhpWord ? 'PHPWord ${поле}' : 'переменные не найдены')),
+    ];
+}
+
+function loadDemoOverrides(): array
+{
+    $source = is_file(DOCGEN_DEMO_OVERRIDES_FILE) ? DOCGEN_DEMO_OVERRIDES_FILE : DEMO_OVERRIDES_FILE;
+    return loadJsonFile($source, []);
+}
+
+function loadRecordEdits(): array
+{
+    return loadJsonFile(RECORD_EDITS_FILE, []);
+}
+
+function isUuidLike(string $value): bool
+{
+    return (bool) preg_match('/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i', trim($value));
+}
+
+function cleanupTree(string $path): void
+{
+    if (!is_dir($path)) {
+        if (is_file($path)) {
+            @unlink($path);
+        }
+        return;
+    }
+    foreach (scandir($path) ?: [] as $entry) {
+        if ($entry === '.' || $entry === '..') {
+            continue;
+        }
+        $child = $path . DIRECTORY_SEPARATOR . $entry;
+        if (is_dir($child)) {
+            cleanupTree($child);
+        } else {
+            @unlink($child);
+        }
+    }
+    @rmdir($path);
+}
+
+function recordFields(array $record): array
+{
+    $fields = $record['fields'] ?? [];
+    return is_array($fields) ? $fields : [];
+}

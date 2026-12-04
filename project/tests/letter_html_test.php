@@ -29,6 +29,7 @@ register_shutdown_function(static function () use ($storage): void {
 
 chdir(dirname(__DIR__));
 require __DIR__ . '/../features.php';
+require __DIR__ . '/../table_features.php';
 
 $failures = 0;
 $checks = 0;
@@ -440,8 +441,171 @@ check(!str_contains($htmlOut, '{Телефон}'), 'в HTML-документе �
 check(str_contains($htmlOut, 'Уважаемый'), 'включённые переменные подставлены');
 @unlink($htmlSource);
 
+// 16. Серверная выборка книги: страницы, фильтры и счётчики.
+$testRecords = [];
+for ($i = 0; $i < 95; $i++) {
+    $testRecords[] = [
+        'id' => 'rec-' . $i,
+        'source' => 'Книга',
+        'source_key' => $i % 2 === 0 ? 'guber' : 'test',
+        'kind' => '',
+        'fields' => [
+            'Регион' => $i % 3 === 0 ? 'Москва' : 'Татарстан',
+            'ИНН' => '7700000' . $i,
+            'Должность' => 'Начальник отдела ' . ($i % 5),
+            'Статус ЕГРЮЛ' => $i % 7 === 0 ? 'Не действует' : 'Действует',
+        ],
+    ];
+}
+$payload = docgenRecordsPayload(['records' => $testRecords], [], ['source' => 'all', 'region' => 'all', 'query' => '', 'facets' => []], 1);
+check($payload['total'] === 95, 'все записи учтены в выборке');
+check(count($payload['records']) === 30, 'на страницу отдаётся ровно 30 записей');
+check($payload['pageCount'] === 4, 'число страниц считается от общего количества');
+check(docgenRecordsPayload(['records' => $testRecords], [], [], 99)['page'] === 4, 'номер страницы ограничен последней');
+
+$page3 = docgenRecordsPayload(['records' => $testRecords], [], [], 3);
+check($page3['records'][0]['id'] === 'rec-60', 'третья страница начинается с 61-й записи', (string) ($page3['records'][0]['id'] ?? ''));
+
+$bySource = docgenRecordsPayload(['records' => $testRecords], [], ['source' => 'guber'], 1);
+check($bySource['total'] === 48, 'фильтр по источнику применяется на сервере', (string) $bySource['total']);
+
+$byQuery = docgenRecordsPayload(['records' => $testRecords], [], ['query' => '770000077'], 1);
+check($byQuery['total'] === 1, 'поиск по полям находит запись', (string) $byQuery['total']);
+check(docgenRecordsPayload(['records' => $testRecords], [], ['query' => '7700000077'], 1)['total'] === 0, 'поиск не находит несуществующий ИНН');
+
+$byRegion = docgenRecordsPayload(['records' => $testRecords], [], ['facets' => ['Регион' => ['Москва']]], 1);
+check($byRegion['total'] === 32, 'фильтр по региону из шапки работает', (string) $byRegion['total']);
+
+$noRegion = docgenRecordsPayload(['records' => $testRecords], [], ['facets' => ['Регион' => []]], 1);
+check($noRegion['total'] === 0, 'пустой набор галочек даёт пустую выборку, как в Excel');
+
+$regionFacet = [];
+foreach ($byRegion['facets']['Регион'] as $entry) {
+    $regionFacet[$entry['value']] = $entry['count'];
+}
+check(($regionFacet['Москва'] ?? 0) === 32, 'счётчик региона не учитывает собственный фильтр', (string) ($regionFacet['Москва'] ?? 0));
+check(($regionFacet['Татарстан'] ?? 0) === 63, 'в счётчике видны и отфильтрованные значения', (string) ($regionFacet['Татарстан'] ?? 0));
+
+$statusFacet = [];
+foreach ($byRegion['facets']['Статус ЕГРЮЛ'] as $entry) {
+    $statusFacet[$entry['value']] = $entry['count'];
+}
+check(($statusFacet['inactive'] ?? 0) === 5, 'статус «не действует» группируется отдельно', (string) ($statusFacet['inactive'] ?? 0));
+check(($statusFacet['active'] ?? 0) === 27, 'счётчик действующих считается по остальным записям', (string) ($statusFacet['active'] ?? 0));
+
+// Настройки вида: ширины столбцов общие и переживают перезагрузку.
+docgenWriteJson(docgenTableViewFile(), ['widths' => ['Регион' => '180', 'ИНН' => 120], 'fit' => true, 'updatedAt' => date(DATE_ATOM)]);
+$view = docgenTableView();
+check(($view['widths']['Регион'] ?? 0) === 180, 'ширина столбца сохраняется числом');
+check($view['fit'] === true, 'режим «по ширине окна» сохраняется');
+docgenWriteJson(docgenTableViewFile(), ['widths' => ['Регион' => 20, 'ИНН' => 5000], 'fit' => false]);
+$clean = docgenTableView();
+check($clean['widths'] === [], 'недопустимые ширины отбрасываются');
+
 // 7. Backup includes the per-template letter config.
 check(isset(docgenBackupFileMap(false)['templates/letters.json']), 'letters.json is in the backup');
+
+// 17. Задачи рассылки: план создаётся без генерации, прогресс считается по очереди.
+require_once __DIR__ . '/../mailing_tasks.php';
+$planIds = [];
+for ($i = 1; $i <= 7; $i++) {
+    $planIds[] = 'mail-' . $i;
+}
+$task = docgenMailingCreate([
+    'name' => 'Проверка плана',
+    'templateId' => 'sample-docx',
+    'ids' => $planIds,
+    'excludedFields' => [],
+    'letter' => [],
+]);
+check(($task['plannedCount'] ?? 0) === 7, 'задача запоминает весь отбор без генерации', (string) ($task['plannedCount'] ?? 0));
+check(($task['status'] ?? '') === 'generating', 'новая задача переходит в генерацию');
+check(is_file(docgenMailingTaskFile((string) $task['id'])), 'задача сохраняется на диск');
+$storedPlan = docgenMailingPlan((string) $task['id']);
+check(count((array) ($storedPlan['ids'] ?? [])) === 7, 'план хранит все id для фоновой генерации');
+
+// Письма задачи попадают в очередь с привязкой к задаче — по ней считается прогресс.
+foreach ($planIds as $position => $mailId) {
+    if ($position >= 3) {
+        break;
+    }
+    docgenSaveQueueItem([
+        'id' => str_pad((string) ($position + 1), 32, 'b', STR_PAD_LEFT),
+        'batchId' => '',
+        'mailingTaskId' => (string) $task['id'],
+        'recordId' => $mailId,
+        'status' => 'queued',
+        'to' => 'r@example.com',
+        'subject' => 'Тема',
+        'body' => 'Текст',
+        'bodyHtml' => '',
+        'createdAt' => date(DATE_ATOM),
+    ]);
+}
+$metrics = docgenMailingMetrics((string) $task['id']);
+check(($metrics['ready'] ?? 0) === 3, 'готовые письма задачи считаются по привязке', (string) ($metrics['ready'] ?? 0));
+check(($metrics['unresolved'] ?? -1) === 4, 'нерешённые письма = план минус готовые', (string) ($metrics['unresolved'] ?? -1));
+check(($metrics['planned'] ?? 0) === 7, 'план остаётся виден рядом с прогрессом');
+
+// Очередь не обрезается: отправка обязана видеть все письма, а не первые 500.
+$queueIds = [];
+for ($i = 1; $i <= 520; $i++) {
+    $queueIds[] = str_pad((string) $i, 32, 'c', STR_PAD_LEFT);
+    docgenSaveQueueItem([
+        'id' => end($queueIds),
+        'batchId' => '',
+        'recordId' => 'bulk-' . $i,
+        'status' => 'scheduled',
+        'to' => 'bulk' . $i . '@example.com',
+        'subject' => 'Тема',
+        'body' => 'Текст',
+        'bodyHtml' => '',
+        'createdAt' => date(DATE_ATOM),
+    ]);
+}
+$allScheduled = array_filter(docgenQueueList(true), static fn(array $item): bool => ($item['status'] ?? '') === 'scheduled');
+check(count($allScheduled) >= 520, 'список очереди не обрезается на 500 письмах', (string) count($allScheduled));
+$recent = docgenQueueRecent();
+check(count($recent) === 500, 'интерфейсу отдаются только свежие 500 писем', (string) count($recent));
+
+// Пауза останавливает генерацию, повторное включение её возвращает.
+$paused = docgenMailingTask((string) $task['id']);
+$paused['status'] = 'paused';
+docgenMailingSaveTask($paused);
+$tick = docgenMailingGenerateTick((string) $task['id']);
+check(($tick['reason'] ?? '') === 'paused', 'на паузе тик ничего не генерирует');
+$paused['status'] = 'cancelled';
+docgenMailingSaveTask($paused);
+$stopped = docgenMailingGenerateTick((string) $task['id']);
+check(($stopped['reason'] ?? '') === 'not_generating', 'отменённая задача не генерируется');
+
+// Удаление задачи убирает план, но не трогает письма в очереди.
+$queuedBefore = count(docgenQueueList(true));
+docgenMailingDelete((string) $task['id']);
+check(docgenMailingTask((string) $task['id']) === [], 'удалённая задача исчезает из списка');
+check(count(docgenQueueList(true)) === $queuedBefore, 'удаление задачи не удаляет письма очереди');
+
+// 18. Отправленное письмо освобождает диск, но остаётся в журнале.
+$sentId = str_pad('d', 32, 'd', STR_PAD_LEFT);
+$sentDir = docgenQueuePath($sentId);
+docgenEnsureDir($sentDir);
+file_put_contents($sentDir . '/document.pdf', '%PDF-1.4');
+file_put_contents($sentDir . '/document.docx', 'PK');
+docgenSaveQueueItem([
+    'id' => $sentId,
+    'batchId' => '',
+    'recordId' => 'cleanup-1',
+    'status' => 'sent',
+    'to' => 'x@example.com',
+    'subject' => 'Тема',
+    'body' => 'Текст',
+    'bodyHtml' => '',
+    'createdAt' => date(DATE_ATOM),
+]);
+check(is_file($sentDir . '/document.pdf'), 'до очистки PDF на месте');
+check(docgenCleanupSentFiles($sentDir) === true, 'очистка сообщает об успехе');
+check(!is_file($sentDir . '/document.pdf') && !is_file($sentDir . '/document.docx'), 'PDF и DOCX удалены после отправки');
+check((docgenReadQueueItem($sentId)['status'] ?? '') === 'sent', 'запись журнала сохраняется после очистки');
 
 echo $failures === 0 ? "OK: {$checks} checks passed\n" : "FAILED: {$failures} of {$checks}\n";
 exit($failures === 0 ? 0 : 1);
