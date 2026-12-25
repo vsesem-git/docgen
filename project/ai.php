@@ -30,7 +30,7 @@ function docgenAiProviders(): array
         'groq' => [
             'label' => 'Groq — бесплатно, очень быстро',
             'baseUrl' => 'https://api.groq.com/openai/v1',
-            'models' => ['llama-3.3-70b-versatile', 'qwen/qwen3-32b', 'openai/gpt-oss-120b', 'llama-3.1-8b-instant'],
+            'models' => ['llama-3.1-8b-instant', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'llama-3.3-70b-versatile'],
         ],
         'cerebras' => [
             'label' => 'Cerebras — бесплатно, большой дневной лимит',
@@ -233,14 +233,7 @@ function docgenAiChat(array $messages, array $options = []): array
             }
         }
         if ($response['code'] < 200 || $response['code'] >= 300 || trim($content) === '') {
-            $message = '';
-            if (is_array($decoded)) {
-                $error = $decoded['error']['message'] ?? $decoded['error'] ?? '';
-                $message = is_string($error) ? trim($error) : '';
-            }
-            if ($message === '') {
-                $message = 'Провайдер ИИ ответил HTTP ' . $response['code'] . ($response['code'] === 429 ? ' (дневной или минутный лимит исчерпан).' : '.');
-            }
+            $message = docgenAiProviderErrorMessage(is_array($decoded) ? $decoded : [], (int) $response['code'], (string) $settings['model']);
             throw new RuntimeException(mb_substr(preg_replace('/[\\r\\n\\x00-\\x1F\\x7F]+/', ' ', $message) ?? $message, 0, 300, 'UTF-8'));
         }
         docgenAiLog($task, 'ok');
@@ -251,14 +244,141 @@ function docgenAiChat(array $messages, array $options = []): array
     }
 }
 
+/**
+ * Переводит ошибку провайдера в действие оператора. Главная ветка —
+ * model_not_found («модель не существует или нет доступа»): на бесплатных
+ * тарифах Groq часть моделей ключа просто не видит, и сырая английская
+ * строка не ведёт ни к какому шагу, а подсказка — ведёт в список моделей.
+ */
+function docgenAiProviderErrorMessage(array $decoded, int $code, string $model = ''): string
+{
+    $error = $decoded['error'] ?? '';
+    $message = '';
+    $errorCode = '';
+    if (is_array($error)) {
+        $message = trim((string) ($error['message'] ?? ''));
+        $errorCode = trim((string) ($error['code'] ?? $error['type'] ?? ''));
+    } elseif (is_string($error)) {
+        $message = trim($error);
+    }
+    $lower = mb_strtolower($message, 'UTF-8');
+    if ($errorCode === 'model_not_found' || str_contains($lower, 'does not exist') || str_contains($lower, 'model_not_found')) {
+        $name = $model !== '' ? ' «' . $model . '»' : '';
+        return 'Модель' . $name . ' недоступна этому ключу провайдера. В настройках ИИ нажмите «Список моделей», выберите доступную и сохраните настройки.';
+    }
+    if ($code === 401 || $code === 403) {
+        return 'Провайдер отклонил API-ключ (HTTP ' . $code . '): проверьте ключ в настройках ИИ.';
+    }
+    if ($message !== '') {
+        return $message;
+    }
+    return 'Провайдер ИИ ответил HTTP ' . $code . ($code === 429 ? ' (дневной или минутный лимит исчерпан).' : '.');
+}
+
+/** Оставляет от списка провайдера только текстовые чат-модели. */
+function docgenAiFilterModelIds(array $ids): array
+{
+    $clean = [];
+    foreach ($ids as $id) {
+        $id = trim((string) $id);
+        if ($id === '' || in_array($id, $clean, true)) {
+            continue;
+        }
+        $lower = mb_strtolower($id, 'UTF-8');
+        if (str_contains($lower, 'whisper') || str_contains($lower, 'tts') || str_contains($lower, 'orpheus')
+            || str_contains($lower, 'guard') || str_contains($lower, 'safeguard') || str_contains($lower, 'embed')) {
+            continue;
+        }
+        $clean[] = $id;
+    }
+    return $clean;
+}
+
+/**
+ * Список моделей, доступных именно этому ключу: GET {base}/models.
+ * Ключ можно передать разово из формы настроек (не сохраняется), иначе
+ * берётся сохранённый. В стаб-режиме отдаются пресеты провайдера.
+ */
+function docgenAiListModels(array $options = []): array
+{
+    $settings = docgenAiSettings();
+    $providers = docgenAiProviders();
+    $provider = trim((string) ($options['provider'] ?? '')) ?: (string) $settings['provider'];
+    if (!isset($providers[$provider])) {
+        throw new RuntimeException('Выберите провайдера ИИ из списка.');
+    }
+    $baseUrl = trim((string) ($options['baseUrl'] ?? ''));
+    if ($baseUrl === '') {
+        $baseUrl = $provider === (string) $settings['provider'] ? (string) $settings['baseUrl'] : (string) $providers[$provider]['baseUrl'];
+    }
+    $baseUrl = rtrim($baseUrl, '/');
+    if (preg_match('#^https://[^\s/]+#i', $baseUrl) !== 1) {
+        throw new RuntimeException('Укажите HTTPS-адрес API провайдера, затем загрузите список моделей.');
+    }
+    $currentModel = trim((string) ($options['currentModel'] ?? '')) ?: (string) $settings['model'];
+    if (docgenAiStubMode()) {
+        $models = docgenAiFilterModelIds((array) $providers[$provider]['models']);
+        return ['ok' => true, 'provider' => $provider, 'baseUrl' => $baseUrl, 'models' => $models, 'currentModel' => $currentModel, 'currentAvailable' => in_array($currentModel, $models, true), 'stub' => true];
+    }
+    $apiKey = trim((string) ($options['apiKey'] ?? ''));
+    if ($apiKey === '') {
+        $apiKey = docgenAiApiKey();
+    }
+    if ($apiKey === '' || strlen($apiKey) > 4096 || preg_match('/[\r\n\x00-\x1F\x7F]/', $apiKey) === 1) {
+        throw new RuntimeException('Сначала вставьте API-ключ в поле настроек (можно не сохранять) или сохраните его, затем загрузите список моделей.');
+    }
+    try {
+        $response = docgenAiHttpRequest('GET', $baseUrl . '/models', null, ['Authorization: Bearer ' . $apiKey, 'Accept: application/json'], 20);
+        $decoded = json_decode($response['body'], true);
+        $ids = [];
+        if (is_array($decoded)) {
+            foreach ((array) ($decoded['data'] ?? []) as $row) {
+                if (is_array($row) && isset($row['id'])) {
+                    $ids[] = (string) $row['id'];
+                }
+            }
+        }
+        $models = docgenAiFilterModelIds($ids);
+        if ($response['code'] < 200 || $response['code'] >= 300 || $models === []) {
+            throw new RuntimeException(docgenAiProviderErrorMessage(is_array($decoded) ? $decoded : [], (int) $response['code']));
+        }
+        docgenAiLog('models_list', 'ok');
+        return ['ok' => true, 'provider' => $provider, 'baseUrl' => $baseUrl, 'models' => $models, 'currentModel' => $currentModel, 'currentAvailable' => in_array($currentModel, $models, true), 'stub' => false];
+    } catch (Throwable $e) {
+        docgenAiLog('models_list', 'error', $e->getMessage());
+        throw $e instanceof RuntimeException ? $e : new RuntimeException('Не удалось загрузить список моделей провайдера.', 0, $e);
+    }
+}
+
+/** POST ?action=ai_models — модели, доступные ключу из формы или сохранённому. */
+function docgenAiModelsAction(): never
+{
+    try {
+        $result = docgenAiListModels([
+            'provider' => (string) ($_POST['provider'] ?? ''),
+            'baseUrl' => (string) ($_POST['base_url'] ?? ''),
+            'currentModel' => (string) ($_POST['current_model'] ?? ''),
+            'apiKey' => (string) ($_POST['api_key'] ?? ''),
+        ]);
+        sendJson($result);
+    } catch (Throwable $e) {
+        sendJson(['ok' => false, 'error' => $e->getMessage()], 503);
+    }
+}
+
 /** POST-запрос провайдеру: curl, если есть, иначе поток (как у вебинаров). */
 function docgenAiHttpPost(string $url, string $body, array $headers, int $timeout): array
 {
+    return docgenAiHttpRequest('POST', $url, $body, $headers, $timeout);
+}
+
+function docgenAiHttpRequest(string $method, string $url, ?string $body, array $headers, int $timeout): array
+{
+    $isPost = strtoupper($method) === 'POST';
     if (function_exists('curl_init')) {
         $curl = curl_init($url);
-        curl_setopt_array($curl, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => $body,
+        $curlOptions = [
+            CURLOPT_CUSTOMREQUEST => strtoupper($method),
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_HEADER => false,
             CURLOPT_FOLLOWLOCATION => false,
@@ -266,7 +386,11 @@ function docgenAiHttpPost(string $url, string $body, array $headers, int $timeou
             CURLOPT_TIMEOUT => $timeout,
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
-        ]);
+        ];
+        if ($isPost) {
+            $curlOptions[CURLOPT_POSTFIELDS] = $body ?? '';
+        }
+        curl_setopt_array($curl, $curlOptions);
         $raw = curl_exec($curl);
         $code = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
         $error = curl_error($curl);
@@ -277,9 +401,9 @@ function docgenAiHttpPost(string $url, string $body, array $headers, int $timeou
         return ['body' => $raw, 'code' => $code];
     }
     $context = stream_context_create(['http' => [
-        'method' => 'POST',
+        'method' => strtoupper($method),
         'header' => implode("\r\n", $headers),
-        'content' => $body,
+        'content' => $isPost ? ($body ?? '') : null,
         'timeout' => $timeout,
         'ignore_errors' => true,
         'follow_location' => 0,

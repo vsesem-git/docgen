@@ -821,5 +821,31 @@ try {
 check($aiNoKeyRejected, 'без ключа проверка останавливается до сети с понятной причиной');
 check(docgenAiPublicPayload()['keyConfigured'] === false, 'сброс ключа очищает секрет');
 
+// 21. Модели провайдера: доступные ключу подтягиваются списком, недоступная
+// модель превращается в подсказку, а не в сырую английскую ошибку.
+$groqPreset = docgenAiProviders()['groq'];
+check(($groqPreset['models'][0] ?? '') === 'llama-3.1-8b-instant', 'Groq по умолчанию берёт бесплатный llama-3.1-8b-instant, а не 70b, который видят не все ключи');
+
+$filteredModels = docgenAiFilterModelIds(['llama-3.1-8b-instant', 'whisper-large-v3', 'openai/gpt-oss-20b', 'meta-llama/llama-prompt-guard-2-86m', 'playai-tts', 'text-embedding-3-small', 'llama-3.1-8b-instant']);
+check($filteredModels === ['llama-3.1-8b-instant', 'openai/gpt-oss-20b'], 'список моделей оставляет чат-модели и убирает голос, защиту и эмбеддинги', implode(',', $filteredModels));
+
+$modelErrorText = docgenAiProviderErrorMessage(['error' => ['message' => 'The model `llama-3.3-70b-versatile` does not exist or you do not have access to it.', 'code' => 'model_not_found']], 404, 'llama-3.3-70b-versatile');
+check(str_contains($modelErrorText, 'недоступна') && str_contains($modelErrorText, 'Список моделей'), 'model_not_found переводится в подсказку выбрать модель из списка', $modelErrorText);
+
+docgenAiWriteSettings(['enabled' => true, 'provider' => 'groq', 'baseUrl' => '', 'model' => 'no-such-model-for-test'], '', false);
+putenv('DOCGEN_AI_STUB=1');
+$stubList = docgenAiListModels(['provider' => 'groq']);
+check(($stubList['stub'] ?? false) === true && in_array('llama-3.1-8b-instant', (array) ($stubList['models'] ?? []), true), 'стаб списка моделей отдаёт пресеты без сети');
+check(($stubList['currentAvailable'] ?? true) === false, 'список честно помечает модель вне доступа у ключа');
+putenv('DOCGEN_AI_STUB=');
+
+$listNoKey = false;
+try {
+    docgenAiListModels(['provider' => 'groq']);
+} catch (RuntimeException $e) {
+    $listNoKey = str_contains($e->getMessage(), 'ключ');
+}
+check($listNoKey, 'без ключа список моделей не ходит в сеть, а объясняет про ключ');
+
 echo $failures === 0 ? "OK: {$checks} checks passed\n" : "FAILED: {$failures} of {$checks}\n";
 exit($failures === 0 ? 0 : 1);

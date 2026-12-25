@@ -1408,11 +1408,11 @@ body.modal-open{overflow:hidden}
         <div class="notice" style="margin:0 0 14px"><span>🤖</span><div>Бесплатный ИИ по API: Groq или Cerebras (OpenAI-совместимый формат). Ключ хранится только в приватном каталоге вне web-root и не отправляется в браузер. Помощник выключен, пока его не включат здесь; запрос выполняется только по кнопке «Проверить ИИ» в карточке сверки руководителей по ИНН и уходит провайдеру вместе с ФИО и должностью. Учитывайте бесплатные лимиты провайдера и его условия обработки данных.</div></div>
         <div class="settings-grid">
           <div class="field"><label for="aiProviderSelect">Провайдер</label><select id="aiProviderSelect"></select></div>
-          <div class="field"><label for="aiModel">Модель</label><input id="aiModel" type="text" list="aiModelPresets" autocomplete="off" placeholder="llama-3.3-70b-versatile"><datalist id="aiModelPresets"></datalist></div>
+          <div class="field"><label for="aiModelSelect">Модель</label><select id="aiModelSelect"></select><input id="aiModel" type="text" list="aiModelPresets" autocomplete="off" placeholder="llama-3.1-8b-instant" style="margin-top:6px"><datalist id="aiModelPresets"></datalist><span class="small-muted">Нажмите «Список моделей» — подставятся только модели, доступные вашему ключу. В поле ниже можно вписать свою.</span></div>
           <div class="field span2"><label for="aiBaseUrl">Адрес API</label><input id="aiBaseUrl" type="url" autocomplete="off" placeholder="https://api.groq.com/openai/v1"></div>
           <div class="field span2"><label for="aiApiKey">API-ключ провайдера <span id="aiApiKeySaved" class="small-muted"></span></label><input id="aiApiKey" type="password" autocomplete="new-password" placeholder="Вставьте ключ; после сохранения значение будет скрыто"></div>
         </div>
-        <div class="settings-actions"><button class="btn-primary" id="saveAiBtn" type="button">Сохранить настройки ИИ</button><button class="btn-ghost" id="testAiBtn" type="button">Проверить соединение</button><label class="small-muted"><input id="aiEnabledInput" type="checkbox"> Включён</label><label class="small-muted"><input id="clearAiApiKey" type="checkbox"> Удалить сохранённый ключ</label><span class="small-muted" id="aiFeedback"></span></div>
+        <div class="settings-actions"><button class="btn-primary" id="saveAiBtn" type="button">Сохранить настройки ИИ</button><button class="btn-ghost" id="testAiBtn" type="button">Проверить соединение</button><button class="btn-ghost" id="loadAiModelsBtn" type="button">Список моделей</button><label class="small-muted"><input id="aiEnabledInput" type="checkbox"> Включён</label><label class="small-muted"><input id="clearAiApiKey" type="checkbox"> Удалить сохранённый ключ</label><span class="small-muted" id="aiFeedback"></span></div>
       </div>
     </details>
   </section>
@@ -3786,12 +3786,24 @@ function applyAiManagerSuggestions() {
   syncDerivedFields();
   showToast('Предложенное ИИ подставлено в карточку. Проверьте и нажмите «Сохранить карточку».','success');
 }
+function aiFillModelOptions(models, keepValue) {
+  const list=[...new Set((models||[]).filter(Boolean))];
+  const current=keepValue||$('aiModel')?.value.trim()||'';
+  const select=$('aiModelSelect');
+  if(select){
+    const options=list.includes(current)?list:(current?[current,...list]:list);
+    select.innerHTML=options.map(m=>`<option value="${esc(m)}">${esc(m)}${m===current&&!list.includes(m)?' — недоступна ключу':''}</option>`).join('');
+    select.value=current||list[0]||'';
+  }
+  $('aiModelPresets').innerHTML=list.map(m=>`<option value="${esc(m)}">`).join('');
+  return list;
+}
 function aiApplyProviderPreset(provider) {
   const preset=(aiProviders||{})[provider];
   if(!preset)return;
   $('aiBaseUrl').value=preset.baseUrl||'';
   $('aiModel').value=(preset.models||[])[0]||'';
-  $('aiModelPresets').innerHTML=(preset.models||[]).map(m=>`<option value="${esc(m)}">`).join('');
+  aiFillModelOptions(preset.models||[],$('aiModel').value);
 }
 function aiFillSettings(payload) {
   aiEnabled=Boolean(payload.enabled);
@@ -3805,7 +3817,7 @@ function aiFillSettings(payload) {
   $('aiBaseUrl').value=payload.baseUrl||'';
   $('aiModel').value=payload.model||'';
   const preset=(aiProviders||{})[payload.provider];
-  $('aiModelPresets').innerHTML=((preset?.models)||[]).map(m=>`<option value="${esc(m)}">`).join('');
+  aiFillModelOptions(preset?.models||[],payload.model||'');
   $('aiEnabledInput').checked=aiEnabled;
   $('aiApiKey').value='';$('clearAiApiKey').checked=false;
   $('aiApiKeySaved').textContent=aiConfigured?'· сохранён, скрыт':'';
@@ -3853,6 +3865,35 @@ async function testAiSettings() {
     showToast(e.message||'Проверка ИИ не удалась.','error');
   } finally {
     button.disabled=false;button.textContent='Проверить соединение';
+  }
+}
+async function loadAiModels() {
+  const button=$('loadAiModelsBtn');button.disabled=true;button.textContent='Загружаем…';
+  try {
+    const fd=new FormData();
+    fd.append('provider',$('aiProviderSelect').value);
+    fd.append('base_url',$('aiBaseUrl').value.trim());
+    fd.append('current_model',$('aiModel').value.trim());
+    fd.append('api_key',$('aiApiKey').value.trim());
+    const payload=await requestJson('?action=ai_models',{method:'POST',headers:csrfHeaders(),body:fd},30000);
+    const models=payload.models||[];
+    const current=$('aiModel').value.trim();
+    aiFillModelOptions(models,current);
+    if(models.length&&!models.includes(current)){
+      const chosen=models[0];
+      $('aiModel').value=chosen;
+      const select=$('aiModelSelect');if(select)select.value=chosen;
+      $('aiFeedback').textContent=`Модель «${current||'—'}» недоступна этому ключу. Выбрана доступная: ${chosen}. Сохраните настройки.`;
+      showToast('Текущая модель недоступна ключу — выбрана первая доступная из списка провайдера.','error');
+    }else{
+      $('aiFeedback').textContent=`Провайдер вернул ${models.length} доступных моделей вашему ключу.`;
+      showToast(`Доступно моделей: ${models.length}.`,'success');
+    }
+  } catch(e) {
+    $('aiFeedback').textContent=e.message||'Не удалось загрузить список моделей.';
+    showToast(e.message||'Не удалось загрузить список моделей.','error');
+  } finally {
+    button.disabled=false;button.textContent='Список моделей';
   }
 }
 async function runManagerCheckIds(ids, askConfirmation=true) {
@@ -4185,6 +4226,8 @@ $('saveDadataCardsBtn').addEventListener('click',saveDadataCards);
 $('saveDadataBtn').addEventListener('click',saveDadataSettings);
 $('saveAiBtn').addEventListener('click',saveAiSettings);
 $('testAiBtn').addEventListener('click',testAiSettings);
+$('loadAiModelsBtn').addEventListener('click',loadAiModels);
+$('aiModelSelect').addEventListener('change',event=>{$('aiModel').value=event.target.value;});
 $('aiProviderSelect').addEventListener('change',event=>aiApplyProviderPreset(event.target.value));
 $('templateSelect').addEventListener('change',()=>selectTemplate(templateSelect.value));
 $('saveUploadedTemplate').addEventListener('click',saveUploadedTemplate);
