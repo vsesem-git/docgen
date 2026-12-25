@@ -18,6 +18,7 @@ const MAX_ROWS_PER_RUN = 300;
 require __DIR__ . '/features.php';
 require __DIR__ . '/table_features.php';
 require __DIR__ . '/mailing_tasks.php';
+require_once __DIR__ . '/ai.php';
 
 function sendJson(array $payload, int $status = 200): never
 {
@@ -1009,6 +1010,9 @@ tbody tr.manager-position-mismatch td:nth-child(4){background:#fff7e8!important;
 .manager-check-detail .manager-check-values{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-top:8px}
 .manager-check-detail .manager-check-value{min-width:0;border:1px solid #e2eaf1;border-radius:7px;background:#fff;padding:7px 8px;overflow-wrap:anywhere}
 .manager-check-detail .manager-check-value b{display:block;font-size:10.5px;color:#6b7e91;margin-bottom:3px}
+.ai-manager-result{margin-top:5px}
+.ai-manager-mismatch{color:#8a5a00}
+.ai-manager-ok{color:#1d7a3a}
 .check{width:16px;height:16px;accent-color:var(--brand);cursor:pointer}
 .cell-main{font-weight:650;color:#173b60}.cell-sub{font-size:11px;color:var(--muted);margin-top:2px;max-width:320px}
 .badge{display:inline-flex;padding:3px 7px;border-radius:999px;font-size:10.5px;font-weight:700;background:#eef2f7;color:#53687f;white-space:nowrap}
@@ -1397,6 +1401,21 @@ body.modal-open{overflow:hidden}
       </div>
     </details>
   </section>
+  <section class="settings-card" id="aiCard">
+    <details id="aiDetails">
+      <summary><strong>ИИ-помощник · проверка склонений</strong><span class="settings-state bad" id="aiState">Не настроен</span></summary>
+      <div class="settings-body">
+        <div class="notice" style="margin:0 0 14px"><span>🤖</span><div>Бесплатный ИИ по API: Groq или Cerebras (OpenAI-совместимый формат). Ключ хранится только в приватном каталоге вне web-root и не отправляется в браузер. Помощник выключен, пока его не включат здесь; запрос выполняется только по кнопке «Проверить ИИ» в карточке сверки руководителей по ИНН и уходит провайдеру вместе с ФИО и должностью. Учитывайте бесплатные лимиты провайдера и его условия обработки данных.</div></div>
+        <div class="settings-grid">
+          <div class="field"><label for="aiProviderSelect">Провайдер</label><select id="aiProviderSelect"></select></div>
+          <div class="field"><label for="aiModel">Модель</label><input id="aiModel" type="text" list="aiModelPresets" autocomplete="off" placeholder="llama-3.3-70b-versatile"><datalist id="aiModelPresets"></datalist></div>
+          <div class="field span2"><label for="aiBaseUrl">Адрес API</label><input id="aiBaseUrl" type="url" autocomplete="off" placeholder="https://api.groq.com/openai/v1"></div>
+          <div class="field span2"><label for="aiApiKey">API-ключ провайдера <span id="aiApiKeySaved" class="small-muted"></span></label><input id="aiApiKey" type="password" autocomplete="new-password" placeholder="Вставьте ключ; после сохранения значение будет скрыто"></div>
+        </div>
+        <div class="settings-actions"><button class="btn-primary" id="saveAiBtn" type="button">Сохранить настройки ИИ</button><button class="btn-ghost" id="testAiBtn" type="button">Проверить соединение</button><label class="small-muted"><input id="aiEnabledInput" type="checkbox"> Включён</label><label class="small-muted"><input id="clearAiApiKey" type="checkbox"> Удалить сохранённый ключ</label><span class="small-muted" id="aiFeedback"></span></div>
+      </div>
+    </details>
+  </section>
   <div class="legend"><span class="badge active">Действует</span><span class="badge inactive">Не действует</span><span class="badge archive">Архивная запись</span><span class="manager-check-badge match">ФИО совпало</span><span class="manager-check-badge mismatch">ФИО отличается</span><span>Результаты DaData подсвечиваются в таблице; переданные сведения проверяйте вручную.</span></div>
 
   <section class="table-section">
@@ -1669,6 +1688,11 @@ const LETTER_FIELDS = {
 };
 const LETTER_HTML_IDS = ['letterHtmlPattern','letterBodyPattern','letterHtmlTextPattern'];
 let dadataConfigured = false;
+let aiEnabled = false;
+let aiConfigured = false;
+let aiProviders = {};
+let aiManagerAnalysis = null;
+let aiManagerKey = '';
 let managerChecks = {};
 let managerCheckRunning = false;
 let managerCheckCancelRequested = false;
@@ -1947,7 +1971,12 @@ function renderManagerCheckDetail(record) {
   const startDate=check.managerStartDate?`<div class="manager-check-value"><b>Дата назначения на должность · DaData</b>${esc(check.managerStartDate)}</div>`:'';
   const canApplyName=['name_mismatch','both_mismatch','local_missing'].includes(check.status)&&check.managerName;
   const applyName=canApplyName?`<div class="manager-check-value"><b>Сменился руководитель</b><button type="button" class="auto-button btn-small" data-apply-manager-name="${esc(check.managerName)}">Подставить ФИО из DaData</button><span class="small-muted" style="display:block;margin-top:4px">Подставит именительный падеж в карточку; после проверки сохраните её вручную.</span></div>`:'';
-  target.innerHTML=`<div>${managerCheckBadgeMarkup(check)} <span class="small-muted">Проверено: ${esc(checkedAt||'—')}</span></div><div class="manager-check-values"><div class="manager-check-value"><b>ФИО руководителя · в книге</b>${esc(check.localName||'—')}</div><div class="manager-check-value"><b>ФИО руководителя · DaData</b>${esc(check.managerName||'—')}</div><div class="manager-check-value"><b>Должность · в книге</b>${esc(check.localPosition||'—')}</div><div class="manager-check-value"><b>Должность · DaData</b>${esc(check.managerPost||'—')}</div>${startDate}<div class="manager-check-value"><b>Организация DaData · ИНН/КПП</b>${esc(check.organizationName||'—')} · ${esc(check.inn||'—')}${check.kpp?` / ${esc(check.kpp)}`:''}</div>${applyName}</div><div class="small-muted" style="display:block;margin-top:8px">${esc(check.message||'')}</div>`;
+  const aiFullName=(modalInput('ФИО')?.value.trim()||modalInput('Руководитель')?.value.trim()||check.managerName||check.localName||'');
+  const aiJobTitle=(modalInput('Должность руководителя')?.value.trim()||modalInput('Должность')?.value.trim()||check.managerPost||check.localPosition||'');
+  const aiKey=(record.id||'')+'|'+aiFullName+'|'+aiJobTitle;
+  if(aiManagerKey!==aiKey){aiManagerKey=aiKey;aiManagerAnalysis=null;}
+  const aiBlock=aiFullName?`<div class="manager-check-value"><b>Проверка ИИ · пол, обращение и склонения</b><div class="ai-manager-result" id="aiManagerResult">${aiManagerAnalysis?renderAiManagerResult(aiManagerAnalysis):'<span class="small-muted">ИИ сверит пол, ФИО в дательном падеже, обращение и должность с локальными формами карточки. Без вашей кнопки ничего не изменится.</span>'}</div><div class="batch-review-actions" style="margin-top:6px"><button type="button" class="auto-button btn-small" data-ai-manager-check${aiEnabled?'':' disabled title="Сначала включите ИИ в настройках"'}>Проверить ИИ</button>${aiManagerAnalysis?'<button type="button" class="btn-ghost btn-small" data-ai-manager-apply>Применить предложенное</button>':''}<span class="small-muted">${aiEnabled?'Запрос уйдёт провайдеру с ФИО и должностью из карточки.':'ИИ выключен: включите его в блоке «ИИ-помощник» в настройках.'}</span></div></div>`:'';
+  target.innerHTML=`<div>${managerCheckBadgeMarkup(check)} <span class="small-muted">Проверено: ${esc(checkedAt||'—')}</span></div><div class="manager-check-values"><div class="manager-check-value"><b>ФИО руководителя · в книге</b>${esc(check.localName||'—')}</div><div class="manager-check-value"><b>ФИО руководителя · DaData</b>${esc(check.managerName||'—')}</div><div class="manager-check-value"><b>Должность · в книге</b>${esc(check.localPosition||'—')}</div><div class="manager-check-value"><b>Должность · DaData</b>${esc(check.managerPost||'—')}</div>${startDate}<div class="manager-check-value"><b>Организация DaData · ИНН/КПП</b>${esc(check.organizationName||'—')} · ${esc(check.inn||'—')}${check.kpp?` / ${esc(check.kpp)}`:''}</div>${applyName}</div>${aiBlock}<div class="small-muted" style="display:block;margin-top:8px">${esc(check.message||'')}</div>`;
 }
 function modalFieldLabel(name) {
   const labels={
@@ -3702,6 +3731,130 @@ async function saveDadataSettings() {
   } catch(e) {$('dadataFeedback').textContent=e.message||'Ошибка сохранения ключа.';showToast(e.message||'Ошибка настроек DaData.','error');}
   finally {button.disabled=false;button.textContent='Сохранить API-ключ';}
 }
+function renderAiManagerResult(result) {
+  const a=result?.analysis||{};
+  const cases=a.nameCases||{};
+  const genderLabel=a.gender==='female'?'женский':(a.gender==='male'?'мужской':'не определён');
+  const mismatches=a.mismatches||[];
+  const mismatchHtml=mismatches.length
+    ? `<ul style="margin:4px 0 0 16px;padding:0">${mismatches.map(m=>`<li class="ai-manager-mismatch"><b>${esc(m.label)}:</b> в карточке «${esc(m.local)}», ИИ предлагает «${esc(m.suggested)}»</li>`).join('')}</ul>`
+    : '<div class="ai-manager-ok">Расхождений с локальными формами карточки не найдено.</div>';
+  const notes=(a.notes||[]).length?`<div class="small-muted" style="margin-top:3px">${a.notes.map(note=>esc(note)).join(' ')}</div>`:'';
+  return `<div><b>${esc(a.greeting||'—')}</b> · пол: ${esc(genderLabel)}</div>`
+    +`<div class="small-muted" style="margin-top:2px">ФИО в дательном падеже: ${esc(cases.dative||'—')} · должность в дательном падеже: ${esc(a.jobTitleDative||'—')}</div>`
+    +mismatchHtml+notes
+    +`<div class="small-muted" style="margin-top:3px">Модель: ${esc(result?.model||'—')}${result?.provider?` · ${esc(result.provider)}`:''}${result?.stub?' · стаб без сети':''}</div>`;
+}
+async function checkAiManager(button) {
+  const fullName=modalInput('ФИО')?.value.trim()||modalInput('Руководитель')?.value.trim()||'';
+  const jobTitle=modalInput('Должность руководителя')?.value.trim()||modalInput('Должность')?.value.trim()||'';
+  if(!fullName){showToast('Сначала укажите ФИО руководителя в карточке.','error');return;}
+  const fd=new FormData();
+  fd.append('full_name',fullName);
+  fd.append('job_title',jobTitle);
+  fd.append('local_gender',latestInflections?.gender||'');
+  fd.append('local_name_dative',modalInput('ФИО ДП')?.value||latestInflections?.nameCases?.dative||'');
+  fd.append('local_salutation',modalInput('Обращение')?.value||latestInflections?.salutation||'');
+  fd.append('local_job_title_dative',modalInput('Должность руководителя дательный')?.value||latestInflections?.jobCases?.dative||'');
+  const oldText=button.textContent;
+  button.disabled=true;button.textContent='ИИ проверяет…';
+  try {
+    const payload=await requestJson('?action=ai_manager_check',{method:'POST',headers:csrfHeaders(),body:fd},60000);
+    aiManagerAnalysis=payload;
+    aiManagerKey=(activeModalRecordId||'')+'|'+fullName+'|'+jobTitle;
+    const record=activeModalRecordId?findRecord(activeModalRecordId):null;
+    if(record)renderManagerCheckDetail(record);
+    showToast('Проверка ИИ готова: расхождения подсвечены, без кнопки ничего не применено.','success');
+  } catch(e) {
+    showToast(e.message||'Проверка ИИ не удалась.','error');
+  } finally {
+    button.disabled=false;button.textContent=oldText;
+  }
+}
+function applyAiManagerSuggestions() {
+  const result=aiManagerAnalysis;
+  if(!result?.analysis)return;
+  const a=result.analysis;
+  const currentName=modalInput('ФИО')?.value.trim()||modalInput('Руководитель')?.value.trim()||'';
+  if(currentName&&a.nameCases?.nominative&&currentName.toLocaleLowerCase('ru-RU')!==String(a.nameCases.nominative).toLocaleLowerCase('ru-RU')){
+    showToast('ФИО в карточке изменилось после проверки ИИ. Нажмите «Проверить ИИ» заново.','error');
+    return;
+  }
+  if(a.nameCases?.dative){setModalField('ФИО ДП',a.nameCases.dative);derivedManual.nameDative=true;}
+  if(a.jobTitleDative){setModalField('Должность руководителя дательный',a.jobTitleDative);derivedManual.jobDative=true;}
+  if(a.salutationWord){setModalField('Обращение',a.salutationWord+',');derivedManual.salutation=true;}
+  syncDerivedFields();
+  showToast('Предложенное ИИ подставлено в карточку. Проверьте и нажмите «Сохранить карточку».','success');
+}
+function aiApplyProviderPreset(provider) {
+  const preset=(aiProviders||{})[provider];
+  if(!preset)return;
+  $('aiBaseUrl').value=preset.baseUrl||'';
+  $('aiModel').value=(preset.models||[])[0]||'';
+  $('aiModelPresets').innerHTML=(preset.models||[]).map(m=>`<option value="${esc(m)}">`).join('');
+}
+function aiFillSettings(payload) {
+  aiEnabled=Boolean(payload.enabled);
+  aiConfigured=Boolean(payload.keyConfigured);
+  aiProviders=payload.providers||{};
+  const select=$('aiProviderSelect');
+  if(select&&!select.options.length){
+    select.innerHTML=Object.entries(aiProviders).map(([id,preset])=>`<option value="${esc(id)}">${esc(preset.label||id)}</option>`).join('');
+  }
+  if(select)select.value=payload.provider||'groq';
+  $('aiBaseUrl').value=payload.baseUrl||'';
+  $('aiModel').value=payload.model||'';
+  const preset=(aiProviders||{})[payload.provider];
+  $('aiModelPresets').innerHTML=((preset?.models)||[]).map(m=>`<option value="${esc(m)}">`).join('');
+  $('aiEnabledInput').checked=aiEnabled;
+  $('aiApiKey').value='';$('clearAiApiKey').checked=false;
+  $('aiApiKeySaved').textContent=aiConfigured?'· сохранён, скрыт':'';
+  const state=$('aiState');
+  state.textContent=aiEnabled?`Включён · ${payload.model||''}`:(aiConfigured?'Настроен · выключен':'Не настроен');
+  state.className='settings-state '+(aiEnabled?'ok':'bad');
+  const record=activeModalRecordId?findRecord(activeModalRecordId):null;
+  if(record)renderManagerCheckDetail(record);
+}
+async function loadAiSettings() {
+  const response=await fetch('?action=ai_settings',{cache:'no-store'});
+  const payload=await response.json();
+  if(!response.ok||!payload.ok)throw new Error(payload.error||'Не удалось прочитать настройки ИИ.');
+  aiFillSettings(payload);
+}
+async function saveAiSettings() {
+  const fd=new FormData();
+  fd.append('enabled',$('aiEnabledInput').checked?'1':'');
+  fd.append('provider',$('aiProviderSelect').value);
+  fd.append('base_url',$('aiBaseUrl').value.trim());
+  fd.append('model',$('aiModel').value.trim());
+  fd.append('api_key',$('aiApiKey').value.trim());
+  if($('clearAiApiKey').checked)fd.append('clear_api_key','1');
+  const button=$('saveAiBtn');button.disabled=true;button.textContent='Сохраняем…';
+  try {
+    const payload=await requestJson('?action=save_ai_settings',{method:'POST',headers:csrfHeaders(),body:fd},30000);
+    aiFillSettings(payload);
+    $('aiFeedback').textContent=payload.enabled&&!payload.keyConfigured?'Настройки сохранены, но ключ не задан: ИИ ещё не заработает.':'Настройки ИИ сохранены.';
+    showToast('Настройки ИИ сохранены.','success');
+  } catch(e) {
+    $('aiFeedback').textContent=e.message||'Ошибка сохранения настроек ИИ.';
+    showToast(e.message||'Ошибка настроек ИИ.','error');
+  } finally {
+    button.disabled=false;button.textContent='Сохранить настройки ИИ';
+  }
+}
+async function testAiSettings() {
+  const button=$('testAiBtn');button.disabled=true;button.textContent='Проверяем…';
+  try {
+    const payload=await requestJson('?action=ai_test',{method:'POST',headers:csrfHeaders(),body:new FormData()},60000);
+    $('aiFeedback').textContent=`ИИ ответил: «${payload.answer||'—'}» (${payload.model||''})`;
+    showToast('Соединение с ИИ работает.','success');
+  } catch(e) {
+    $('aiFeedback').textContent=e.message||'Проверка ИИ не удалась.';
+    showToast(e.message||'Проверка ИИ не удалась.','error');
+  } finally {
+    button.disabled=false;button.textContent='Проверить соединение';
+  }
+}
 async function runManagerCheckIds(ids, askConfirmation=true) {
   const unique=[...new Set(ids.map(String).filter(Boolean))];
   if(!unique.length){showToast('Отметьте одну или несколько записей для сверки.','error');return;}
@@ -3947,6 +4100,7 @@ async function init() {
     try { await loadSmtpSettings(); } catch(e) { $('smtpFeedback').textContent=e.message||'Не удалось загрузить SMTP-настройки.'; }
     try { await loadLetterTemplate(); } catch(e) { $('letterFeedback').textContent=e.message||'Не удалось загрузить шаблон письма.'; }
     try { await loadDadataSettings(); } catch(e) { $('dadataFeedback').textContent=e.message||'Не удалось загрузить настройки DaData.'; }
+    try { await loadAiSettings(); } catch(e) { $('aiFeedback').textContent=e.message||'Не удалось загрузить настройки ИИ.'; }
     try { await refreshQueue(); } catch(e) { $('queueCount').textContent='Ошибка загрузки'; }
     try { await refreshMailing(); } catch(e) { $('mailingCount').textContent='Ошибка загрузки'; }
     try { await refreshMailingAccounts(true); syncMailingSelection(); } catch(e) { const box=$('mailingAccountJobs'); if(box)box.textContent=e.message||'Не удалось загрузить ящики.'; }
@@ -4029,6 +4183,9 @@ $('dadataMappingList').addEventListener('input',event=>{if(event.target.dataset.
 $('applyDadataMappingBtn').addEventListener('click',buildDadataPreview);
 $('saveDadataCardsBtn').addEventListener('click',saveDadataCards);
 $('saveDadataBtn').addEventListener('click',saveDadataSettings);
+$('saveAiBtn').addEventListener('click',saveAiSettings);
+$('testAiBtn').addEventListener('click',testAiSettings);
+$('aiProviderSelect').addEventListener('change',event=>aiApplyProviderPreset(event.target.value));
 $('templateSelect').addEventListener('change',()=>selectTemplate(templateSelect.value));
 $('saveUploadedTemplate').addEventListener('click',saveUploadedTemplate);
 $('createHtmlTemplate').addEventListener('click',()=>openHtmlEditor());
@@ -4146,6 +4303,12 @@ $('managerCheckDetail').addEventListener('click',event=>{
   modalSourceEdited.name=true;
   updateInflections('name');
   showToast('ФИО из DaData подставлено. Проверьте карточку и нажмите «Сохранить карточку».','success');
+});
+$('managerCheckDetail').addEventListener('click',event=>{
+  const checkButton=event.target.closest('[data-ai-manager-check]');
+  if(checkButton){checkAiManager(checkButton);return;}
+  const applyButton=event.target.closest('[data-ai-manager-apply]');
+  if(applyButton)applyAiManagerSuggestions();
 });
 ['smtpHost','smtpFromEmail'].forEach(id=>$(id).addEventListener('input',updateSmtpState));
 $('smtpPort').addEventListener('change',()=>{

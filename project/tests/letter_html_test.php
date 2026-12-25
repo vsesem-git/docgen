@@ -752,5 +752,74 @@ check(in_array($boundItemIds[0], $dueIds, true), 'cron-выборка включ
 
 docgenMailingDelete((string) $boundTask['id']);
 
+// 20. ИИ-помощник: настройки без утечки ключа, проверка кандидата сверки по ИНН.
+require_once __DIR__ . '/../ai.php';
+$aiDefaults = docgenAiSettings();
+check(($aiDefaults['provider'] ?? '') === 'groq' && ($aiDefaults['enabled'] ?? true) === false, 'ИИ по умолчанию выключен, провайдер по умолчанию — Groq');
+check(str_contains((string) ($aiDefaults['baseUrl'] ?? ''), 'api.groq.com'), 'адрес Groq подставляется из пресета');
+check(docgenAiPublicPayload()['keyConfigured'] === false, 'без ключа публичная картина честно говорит «не настроен»');
+
+docgenAiWriteSettings(['enabled' => true, 'provider' => 'cerebras', 'baseUrl' => '', 'model' => 'gpt-oss-120b'], 'test-ai-key-123', false);
+$aiPayload = docgenAiPublicPayload();
+check(($aiPayload['provider'] ?? '') === 'cerebras' && ($aiPayload['enabled'] ?? false) === true, 'настройки ИИ сохраняют провайдера и включённость');
+check(str_contains((string) ($aiPayload['baseUrl'] ?? ''), 'api.cerebras.ai'), 'пустой адрес Cerebras заменяется пресетом');
+check(($aiPayload['keyConfigured'] ?? false) === true && !str_contains((string) json_encode($aiPayload), 'test-ai-key-123'), 'ключ ИИ хранится отдельно и не попадает в ответ браузера');
+check(docgenAiApiKey() === 'test-ai-key-123', 'ключ читается из приватного секрета');
+
+$aiBadProvider = false;
+try {
+    docgenAiWriteSettings(['enabled' => true, 'provider' => 'custom', 'baseUrl' => '', 'model' => 'x'], '', false);
+} catch (InvalidArgumentException $e) {
+    $aiBadProvider = str_contains($e->getMessage(), 'HTTPS');
+}
+check($aiBadProvider, 'свой API без HTTPS-адреса отклоняется');
+
+putenv('DOCGEN_AI_STUB=1');
+$managerResult = docgenAiAnalyzeManager([
+    'fullName' => 'Иванова Анна Сергеевна',
+    'jobTitle' => 'Директор',
+    'localGender' => 'male',
+    'localNameDative' => 'Ивановой Анне Сергеевне',
+    'localSalutation' => 'Уважаемый,',
+    'localJobTitleDative' => 'директору',
+]);
+$managerAnalysis = $managerResult['analysis'];
+check(($managerAnalysis['gender'] ?? '') === 'female', 'ИИ определяет женский пол по отчеству', (string) ($managerAnalysis['gender'] ?? ''));
+check(($managerAnalysis['greeting'] ?? '') === 'Уважаемая Анна Сергеевна!', 'ИИ собирает обращение с именем и отчеством', (string) ($managerAnalysis['greeting'] ?? ''));
+check(($managerAnalysis['nameCases']['dative'] ?? '') === 'Ивановой Анне Сергеевне', 'ИИ возвращает дательный падеж ФИО');
+$mismatchFields = array_column((array) ($managerAnalysis['mismatches'] ?? []), 'field');
+check(in_array('gender', $mismatchFields, true), 'неверный локальный пол подсвечивается как расхождение');
+check(in_array('salutation', $mismatchFields, true), 'несоответствующее обращение подсвечивается как расхождение');
+check(!in_array('nameDative', $mismatchFields, true), 'совпадающий дательный падеж расхождением не считается');
+check(($managerResult['stub'] ?? false) === true && ($managerResult['provider'] ?? '') === 'cerebras', 'стаб помечает ответ и берёт провайдера из настроек');
+
+$aiGarbageRejected = false;
+try {
+    docgenAiParseManagerAnalysis('это вообще не JSON ответ модели');
+} catch (RuntimeException $e) {
+    $aiGarbageRejected = str_contains($e->getMessage(), 'формату');
+}
+check($aiGarbageRejected, 'неформатный ответ модели отклоняется, а не применяется');
+
+docgenAiWriteSettings(['enabled' => false, 'provider' => 'cerebras', 'baseUrl' => '', 'model' => 'gpt-oss-120b'], '', false);
+$aiDisabledRejected = false;
+try {
+    docgenAiAnalyzeManager(['fullName' => 'Иванов Иван Иванович', 'jobTitle' => 'Директор']);
+} catch (RuntimeException $e) {
+    $aiDisabledRejected = str_contains($e->getMessage(), 'выключен');
+}
+check($aiDisabledRejected, 'выключенный помощник отказываются проверять (даже в стабе)');
+
+putenv('DOCGEN_AI_STUB=');
+docgenAiWriteSettings(['enabled' => true, 'provider' => 'groq', 'baseUrl' => '', 'model' => 'llama-3.3-70b-versatile'], '', true);
+$aiNoKeyRejected = false;
+try {
+    docgenAiAnalyzeManager(['fullName' => 'Иванов Иван Иванович', 'jobTitle' => 'Директор']);
+} catch (RuntimeException $e) {
+    $aiNoKeyRejected = str_contains($e->getMessage(), 'ключ');
+}
+check($aiNoKeyRejected, 'без ключа проверка останавливается до сети с понятной причиной');
+check(docgenAiPublicPayload()['keyConfigured'] === false, 'сброс ключа очищает секрет');
+
 echo $failures === 0 ? "OK: {$checks} checks passed\n" : "FAILED: {$failures} of {$checks}\n";
 exit($failures === 0 ? 0 : 1);

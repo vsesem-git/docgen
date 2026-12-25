@@ -20,6 +20,9 @@ define('DOCGEN_CRON_LOCK_FILE', DOCGEN_STORAGE_DIR . '/mailer-cron.lock');
 define('DOCGEN_CRON_STATE_FILE', DOCGEN_STORAGE_DIR . '/mailer-cron-state.json');
 define('DOCGEN_CRON_ACCOUNT_DIR', DOCGEN_STORAGE_DIR . '/mailer-accounts');
 define('DOCGEN_DADATA_SECRET_FILE', DOCGEN_SECRETS_DIR . '/dadata-api-key.json');
+define('DOCGEN_AI_SETTINGS_FILE', DOCGEN_SETTINGS_DIR . '/ai.json');
+define('DOCGEN_AI_SECRET_FILE', DOCGEN_SECRETS_DIR . '/ai-api-key.json');
+define('DOCGEN_AI_LOG_FILE', DOCGEN_STORAGE_DIR . '/ai-requests.json');
 define('DOCGEN_MANAGER_CHECKS_FILE', DOCGEN_STORAGE_DIR . '/manager_checks.json');
 define('DOCGEN_TABLE_DATA_FILE', DOCGEN_STORAGE_DIR . '/table_data.json');
 define('DOCGEN_EXCEL_IMPORT_DIR', DOCGEN_STORAGE_DIR . '/excel-imports');
@@ -1480,11 +1483,13 @@ function docgenBackupFileMap(bool $includeSecrets): array
         'config/smtp-accounts.json' => ['path' => DOCGEN_SMTP_ACCOUNTS_FILE, 'label' => 'Дополнительные SMTP-ящики', 'secret' => false],
         'config/letter-template.json' => ['path' => DOCGEN_LETTER_TEMPLATE_FILE, 'label' => 'Шаблон письма', 'secret' => false],
         'config/mailing.json' => ['path' => DOCGEN_MAILING_SETTINGS_FILE, 'label' => 'Настройки рассылки', 'secret' => false],
+        'config/ai.json' => ['path' => DOCGEN_AI_SETTINGS_FILE, 'label' => 'Настройки ИИ-помощника', 'secret' => false],
     ];
     if ($includeSecrets) {
         $files['secrets/smtp-secret.json'] = ['path' => DOCGEN_SMTP_SECRET_FILE, 'label' => 'Пароль основного SMTP (секрет)', 'secret' => true];
         $files['secrets/smtp-account-secrets.json'] = ['path' => DOCGEN_SMTP_ACCOUNT_SECRETS_FILE, 'label' => 'Пароли SMTP-ящиков (секреты)', 'secret' => true];
         $files['secrets/dadata-api-key.json'] = ['path' => DOCGEN_DADATA_SECRET_FILE, 'label' => 'API-ключ DaData (секрет)', 'secret' => true];
+        $files['secrets/ai-api-key.json'] = ['path' => DOCGEN_AI_SECRET_FILE, 'label' => 'API-ключ ИИ-провайдера (секрет)', 'secret' => true];
     }
     $index = is_file(DOCGEN_TEMPLATE_INDEX) ? docgenReadJson(DOCGEN_TEMPLATE_INDEX, []) : [];
     $files['templates/index.json'] = ['path' => DOCGEN_TEMPLATE_INDEX, 'label' => 'Список шаблонов', 'secret' => false];
@@ -5323,8 +5328,8 @@ function docgenCronSend(?string $accountId = null, bool $spawnWorkers = false): 
 
 function docgenDispatch(string $action): void
 {
-    $postActions = ['save_table_view', 'template_excluded', 'save_template', 'rename_template', 'copy_template', 'replace_template_file', 'delete_template', 'analyze', 'generate', 'save_smtp_settings', 'add_smtp_account', 'delete_smtp_account', 'save_letter_template', 'test_smtp', 'save_dadata_settings', 'check_managers', 'dadata_fetch', 'save_records_bulk', 'update_queue_item', 'send_queue_item', 'mailing_create', 'mailing_action', 'review_batch', 'cancel_batch', 'retry_batch', 'pause_batch', 'resume_batch', 'delete_batch', 'move_batch', 'save_mailing_settings', 'preview_excel_import', 'commit_excel_import', 'export_excel', 'add_table_column', 'add_table_section', 'backup_export', 'backup_preview', 'backup_import'];
-    $getActions = ['templates', 'template_content', 'smtp_settings', 'letter_template', 'mailing_settings', 'dadata_settings', 'queue', 'queue_file', 'download', 'generate_progress', 'records', 'records_ids', 'record', 'table_view', 'mailing_tasks', 'mailing_task', 'mailing_accounts'];
+    $postActions = ['save_table_view', 'template_excluded', 'save_template', 'rename_template', 'copy_template', 'replace_template_file', 'delete_template', 'analyze', 'generate', 'save_smtp_settings', 'add_smtp_account', 'delete_smtp_account', 'save_letter_template', 'test_smtp', 'save_dadata_settings', 'check_managers', 'dadata_fetch', 'save_records_bulk', 'update_queue_item', 'send_queue_item', 'mailing_create', 'mailing_action', 'review_batch', 'cancel_batch', 'retry_batch', 'pause_batch', 'resume_batch', 'delete_batch', 'move_batch', 'save_mailing_settings', 'save_ai_settings', 'ai_test', 'ai_manager_check', 'preview_excel_import', 'commit_excel_import', 'export_excel', 'add_table_column', 'add_table_section', 'backup_export', 'backup_preview', 'backup_import'];
+    $getActions = ['templates', 'template_content', 'smtp_settings', 'letter_template', 'mailing_settings', 'dadata_settings', 'queue', 'queue_file', 'download', 'generate_progress', 'records', 'records_ids', 'record', 'table_view', 'mailing_tasks', 'mailing_task', 'mailing_accounts', 'ai_settings'];
     $method = (string) ($_SERVER['REQUEST_METHOD'] ?? 'GET');
     if (in_array($action, $postActions, true) && $method !== 'POST') {
         sendJson(['ok' => false, 'error' => 'Для этого действия используйте POST.'], 405);
@@ -5407,6 +5412,14 @@ function docgenDispatch(string $action): void
             sendJson(docgenDadataPublicPayload());
         case 'save_dadata_settings':
             docgenSaveDadataSettings();
+        case 'ai_settings':
+            sendJson(docgenAiPublicPayload());
+        case 'save_ai_settings':
+            docgenAiSaveSettingsAction();
+        case 'ai_test':
+            docgenAiTestAction();
+        case 'ai_manager_check':
+            docgenAiManagerCheckAction();
         case 'check_managers':
             docgenCheckManagers();
         case 'generate_progress':
@@ -5645,3 +5658,5 @@ function recordFields(array $record): array
     $fields = $record['fields'] ?? [];
     return is_array($fields) ? $fields : [];
 }
+
+require_once __DIR__ . '/ai.php';
