@@ -607,5 +607,150 @@ check(docgenCleanupSentFiles($sentDir) === true, 'очистка сообщае�
 check(!is_file($sentDir . '/document.pdf') && !is_file($sentDir . '/document.docx'), 'PDF и DOCX удалены после отправки');
 check((docgenReadQueueItem($sentId)['status'] ?? '') === 'sent', 'запись журнала сохраняется после очистки');
 
+// 19. Задача рассылки привязана к ящику и лимиту уже при создании.
+$boundTask = docgenMailingCreate([
+    'name' => 'С ящиком и лимитом',
+    'templateId' => 'sample-docx',
+    'ids' => $planIds,
+    'excludedFields' => [],
+    'letter' => [],
+    'smtpAccountId' => 'default',
+    'ratePerMinute' => 2,
+    'dailyLimit' => 5,
+]);
+check(($boundTask['smtpAccountId'] ?? '') === 'default', 'задача запоминает выбранный ящик', (string) ($boundTask['smtpAccountId'] ?? ''));
+check(($boundTask['smtpAccountLabel'] ?? '') !== '', 'задача хранит подпись ящика для показа в списке');
+check((int) ($boundTask['ratePerMinute'] ?? -1) === 2, 'лимит писем в минуту сохраняется в задаче');
+check((int) ($boundTask['dailyLimit'] ?? -1) === 5, 'дневной лимит сохраняется в задаче');
+
+$clampedTask = docgenMailingCreate([
+    'templateId' => 'sample-docx',
+    'ids' => ['mail-1'],
+    'smtpAccountId' => 'default',
+    'ratePerMinute' => 99,
+    'dailyLimit' => 9999,
+]);
+check((int) ($clampedTask['ratePerMinute'] ?? 0) === 6, 'темп задачи не выше потолка ящика (6/мин)');
+check((int) ($clampedTask['dailyLimit'] ?? 0) === 300, 'дневной лимит задачи не выше потолка (300)');
+docgenMailingDelete((string) $clampedTask['id']);
+
+$unknownAccountRejected = false;
+try {
+    docgenMailingCreate([
+        'templateId' => 'sample-docx',
+        'ids' => ['mail-1'],
+        'smtpAccountId' => 'no-such-mailbox',
+    ]);
+} catch (InvalidArgumentException $e) {
+    $unknownAccountRejected = str_contains($e->getMessage(), 'SMTP-ящик');
+}
+check($unknownAccountRejected, 'несуществующий ящик отклоняется при создании задачи');
+
+$inheritTask = docgenMailingCreate([
+    'templateId' => 'sample-docx',
+    'ids' => ['mail-1'],
+]);
+check(($inheritTask['smtpAccountId'] ?? '') === 'default', 'без ящика задача уходит из основного');
+check((int) ($inheritTask['ratePerMinute'] ?? -1) === 0 && (int) ($inheritTask['dailyLimit'] ?? -1) === 0, 'пустые лимиты в задаче означают «по ящику»');
+docgenMailingDelete((string) $inheritTask['id']);
+
+// Сколько письма задачи уже ушло за минуту и сегодня — по sentAt из журнала.
+// Фиксированный полдень: иначе у полуночи «час назад» попадает во вчерашний день.
+$nowTs = strtotime('2026-11-24 12:00:00');
+$allowanceItems = [
+    ['mailingTaskId' => 'task-a', 'status' => 'sent', 'sentAt' => date(DATE_ATOM, $nowTs)],
+    ['mailingTaskId' => 'task-a', 'status' => 'sent', 'sentAt' => date(DATE_ATOM, $nowTs - 30)],
+    ['mailingTaskId' => 'task-a', 'status' => 'sent', 'sentAt' => date(DATE_ATOM, $nowTs - 3600)],
+    ['mailingTaskId' => 'task-a', 'status' => 'sent', 'sentAt' => date(DATE_ATOM, $nowTs - 90000)],
+    ['mailingTaskId' => 'task-a', 'status' => 'scheduled', 'sentAt' => date(DATE_ATOM, $nowTs)],
+    ['mailingTaskId' => 'task-b', 'status' => 'sent', 'sentAt' => date(DATE_ATOM, $nowTs)],
+    ['status' => 'sent', 'sentAt' => date(DATE_ATOM, $nowTs)],
+];
+$allowances = docgenMailingTaskAllowances($allowanceItems, $nowTs);
+check(($allowances['task-a']['sentLastMinute'] ?? -1) === 2, 'минутный счётчик задачи считает только свежие отправки', (string) ($allowances['task-a']['sentLastMinute'] ?? -1));
+check(($allowances['task-a']['sentToday'] ?? -1) === 3, 'дневной счётчик задачи не смешивается с другими задачами', (string) ($allowances['task-a']['sentToday'] ?? -1));
+
+// Загрузка ящика: привязанная задача, пачка и письма в очереди.
+$boundItemIds = [str_pad('e1', 32, 'e', STR_PAD_LEFT), str_pad('e2', 32, 'e', STR_PAD_LEFT)];
+docgenSaveQueueItem([
+    'id' => $boundItemIds[0],
+    'batchId' => '',
+    'mailingTaskId' => (string) $boundTask['id'],
+    'smtpAccountId' => 'default',
+    'recordId' => 'bound-1',
+    'status' => 'scheduled',
+    'to' => 'bound@example.com',
+    'subject' => 'Тема',
+    'body' => 'Текст',
+    'bodyHtml' => '',
+    'createdAt' => date(DATE_ATOM),
+]);
+docgenSaveQueueItem([
+    'id' => $boundItemIds[1],
+    'batchId' => '',
+    'mailingTaskId' => (string) $boundTask['id'],
+    'smtpAccountId' => 'default',
+    'recordId' => 'bound-2',
+    'status' => 'queued',
+    'to' => 'bound2@example.com',
+    'subject' => 'Тема',
+    'body' => 'Текст',
+    'bodyHtml' => '',
+    'createdAt' => date(DATE_ATOM),
+]);
+$jobsBatchId = str_pad('f', 32, 'f', STR_PAD_LEFT);
+docgenSaveBatch([
+    'id' => $jobsBatchId,
+    'name' => 'Пачка для проверки ящика',
+    'status' => 'scheduled',
+    'mode' => 'auto',
+    'itemCount' => 2,
+    'createdAt' => date(DATE_ATOM),
+]);
+foreach ([3, 4] as $suffix) {
+    docgenSaveQueueItem([
+        'id' => str_pad('e' . $suffix, 32, 'e', STR_PAD_LEFT),
+        'batchId' => $jobsBatchId,
+        'smtpAccountId' => 'default',
+        'recordId' => 'batch-' . $suffix,
+        'status' => 'scheduled',
+        'to' => 'batch' . $suffix . '@example.com',
+        'subject' => 'Тема',
+        'body' => 'Текст',
+        'bodyHtml' => '',
+        'createdAt' => date(DATE_ATOM),
+    ]);
+}
+$jobs = docgenMailingAccountJobs('default');
+$jobsTask = null;
+foreach ((array) ($jobs['tasks'] ?? []) as $row) {
+    if (($row['id'] ?? '') === (string) $boundTask['id']) {
+        $jobsTask = $row;
+        break;
+    }
+}
+check($jobsTask !== null, 'привязанная задача видна в загрузке ящика');
+check((int) ($jobsTask['metrics']['ready'] ?? -1) === 2, 'в загрузке ящика у задачи видны готовые письма', (string) ($jobsTask['metrics']['ready'] ?? -1));
+check((int) ($jobsTask['ratePerMinute'] ?? -1) === 2 && (int) ($jobsTask['dailyLimit'] ?? -1) === 5, 'в загрузке ящика видны лимиты задачи');
+$jobsBatch = null;
+foreach ((array) ($jobs['batches'] ?? []) as $row) {
+    if (($row['id'] ?? '') === $jobsBatchId) {
+        $jobsBatch = $row;
+        break;
+    }
+}
+check($jobsBatch !== null && (int) ($jobsBatch['pending'] ?? 0) === 2, 'scheduled-пачка видна в загрузке ящика с числом писем');
+check((int) ($jobs['queue']['scheduled'] ?? 0) >= 3, 'очередь ящика считает письма в расписании', (string) ($jobs['queue']['scheduled'] ?? 0));
+
+$accountsPayload = docgenMailingAccountsPayload();
+check(($accountsPayload['ok'] ?? false) === true && ($accountsPayload['accounts'][0]['jobs']['accountId'] ?? '') === ($accountsPayload['accounts'][0]['id'] ?? ''), 'список ящиков для формы содержит загрузку каждого ящика');
+check(array_key_exists('lettersPerMinute', (array) ($accountsPayload['accounts'][0] ?? [])), 'список ящиков содержит темп ящика для подсказки в форме');
+
+// Письмо привязанной задачи cron находит без пачки: задача уже выбрала ящик.
+$dueIds = array_column(docgenCronDueItems(null), 'id');
+check(in_array($boundItemIds[0], $dueIds, true), 'cron-выборка включает scheduled-письмо задачи без пачки');
+
+docgenMailingDelete((string) $boundTask['id']);
+
 echo $failures === 0 ? "OK: {$checks} checks passed\n" : "FAILED: {$failures} of {$checks}\n";
 exit($failures === 0 ? 0 : 1);

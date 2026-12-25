@@ -901,6 +901,14 @@ button:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}
 .mailing-bar-sent{background:var(--brand);height:100%}
 .mailing-bar-ready{background:#8fc4a8;height:100%}
 .mailing-lasterror{margin-top:7px}
+.mailing-create{border:1px solid var(--line);border-radius:10px;background:#f7fbff;padding:12px 13px;margin-bottom:12px}
+.mailing-create-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px 12px}
+.mailing-create-grid .field{min-width:0}
+.mailing-create-grid input,.mailing-create-grid select{width:100%;min-height:39px;border:1px solid #cbd7e3;border-radius:8px;padding:8px 10px;color:var(--ink);background:#fff;outline:none;font:inherit}
+.mailing-create-grid input:focus,.mailing-create-grid select:focus{border-color:var(--brand);box-shadow:0 0 0 3px rgba(14,79,138,.12)}
+.mailing-account-jobs{margin-top:10px;border:1px dashed #b9cfe3;border-radius:8px;background:#fff;padding:9px 11px;font-size:12.5px;color:var(--ink)}
+.mailing-account-jobs ul{margin:6px 0 4px 17px;padding:0}
+.mailing-account-jobs li{margin:2px 0}
 .var-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:9px}
 .var-tools .small-muted{flex:1;min-width:180px}
 .var-chip{cursor:pointer;background:#fff;border:1px solid #bfd2e6;border-radius:7px;padding:5px 9px;font-size:11.5px;color:#174a7e;font-family:inherit}
@@ -1414,6 +1422,16 @@ body.modal-open{overflow:hidden}
   </section>
   <section class="queue-section" id="mailingTasks">
     <div class="queue-head"><div><h2>Задачи рассылки</h2><p>Для больших баз: 4 000–20 000 писем. Создание задачи только запоминает отбор — документы генерируются в фоне порциями, по мере отправки. Так не нужно ждать час и не нужно держать 20 000 PDF на диске сразу. Разовые пачки до 300 писем формируются кнопкой «Сформировать» и появляются в очереди ниже.</p></div><div class="queue-tools"><span class="pill" id="mailingCount">Задачи загружаются…</span><button type="button" class="btn-ghost btn-small" id="refreshMailingBtn">Обновить</button></div></div>
+    <div class="mailing-create" id="mailingCreateForm">
+      <div class="mailing-create-grid">
+        <div class="field"><label for="mailingTaskName">Название задачи</label><input id="mailingTaskName" type="text" placeholder="Необязательно — подпись по дате" autocomplete="off"></div>
+        <div class="field"><label for="mailingAccountSelect">SMTP-ящик отправителя</label><select id="mailingAccountSelect"></select></div>
+        <div class="field"><label for="mailingRateInput">Лимит писем в минуту</label><input id="mailingRateInput" type="number" min="0" max="6" step="1" placeholder="По ящику"><span class="small-muted">0 — темп ящика из настроек рассылки. Потолок — 6.</span></div>
+        <div class="field"><label for="mailingDailyInput">Дневной лимит задачи</label><input id="mailingDailyInput" type="number" min="0" max="300" step="1" placeholder="По ящику"><span class="small-muted">0 — дневной лимит ящика. Лимит считается по письмам этой задачи.</span></div>
+      </div>
+      <div class="mailing-account-jobs" id="mailingAccountJobs"><span class="small-muted">Выберите ящик — здесь видно, какие задачи рассылки и пачки он уже отправляет.</span></div>
+      <div class="settings-actions"><button class="btn-primary" id="mailingCreateSubmit" type="button">Создать задачу</button><span class="small-muted" id="mailingSelectedCount">Выбрано записей: 0</span><span class="small-muted">Задача запоминает отбор, ящик и лимиты. Документы генерируются в фоне и сразу ставятся в расписание выбранного ящика.</span></div>
+    </div>
     <div id="mailingList" class="queue-list"><div class="empty-state">Загружаем задачи…</div></div>
   </section>
   <section class="queue-section" id="emailQueue">
@@ -1630,6 +1648,8 @@ let templateLibrary = [];
 let editingHtmlTemplateId = '';
 let queueItems = [];
 let mailingTasks = [];
+let mailingAccounts = [];
+let mailingDefaultAccountId = '';
 let reviewBatches = [];
 let activeQueueItemId = '';
 let activeQueuePreview = 'pdf';
@@ -2407,6 +2427,7 @@ function renderTable() {
     else pageRows.forEach(r=>selectedIds.delete(r.id));
     renderTable();
   });
+  syncMailingSelection();
 }
 // ---------- Фильтры в шапке ----------
 function facetLabel(column, value) {
@@ -2865,11 +2886,14 @@ function renderMailing(){
     if(task.status==='paused'||task.status==='failed')actions.push(`<button type="button" class="btn-ghost btn-small" data-mailing-op="resume" data-mailing-id="${esc(task.id)}">Продолжить</button>`);
     if(task.status==='generating'||task.status==='paused')actions.push(`<button type="button" class="btn-ghost btn-small" data-mailing-op="tick" data-mailing-id="${esc(task.id)}">Сгенерировать сейчас</button>`);
     actions.push(`<button type="button" class="btn-ghost btn-small" data-mailing-op="delete" data-mailing-id="${esc(task.id)}">Удалить задачу</button>`);
+    const accountText=task.smtpAccountId?`${task.smtpAccountLabel||task.smtpAccountId}${task.smtpAccountFromEmail?` (${task.smtpAccountFromEmail})`:''}`:'ящик не выбран (основной)';
+    const rateText=Number(task.ratePerMinute||0)?`${Number(task.ratePerMinute)} писем/мин`:'темп по ящику';
+    const dailyText=Number(task.dailyLimit||0)?`дневной лимит задачи: ${Number(task.dailyLimit)}`:'дневной лимит по ящику';
     return `<div class="mailing-task"><div class="mailing-head"><b>${esc(task.name||'Рассылка')}</b><span class="status-label ${css}">${label}</span><span class="small-muted">${esc(task.templateName||'')}</span></div>`
-      +`<div class="mailing-metrics"><span>Всего записей: <b>${total}</b></span><span>Готово писем: <b>${Number(m.ready||0)}</b></span><span>Отправлено: <b>${Number(m.sent||0)}</b></span><span>Ожидает генерации: <b>${Number(m.unresolved||0)}</b></span>${errs?`<span class="mailing-errors">Пропущено: <b>${errs}</b></span>`:''}</div>`
+      +`<div class="mailing-metrics"><span>Всего записей: <b>${total}</b></span><span>Готово писем: <b>${Number(m.ready||0)}</b></span><span>Отправлено: <b>${Number(m.sent||0)}</b></span><span>Ожидает генерации: <b>${Number(m.unresolved||0)}</b></span><span>Ящик: <b>${esc(accountText)}</b></span><span>Темп: <b>${esc(rateText)}</b></span><span>${esc(dailyText)}</span>${errs?`<span class="mailing-errors">Пропущено: <b>${errs}</b></span>`:''}</div>`
       +mailingBar(m,total)
       +(task.lastError?`<div class="small-muted mailing-lasterror">Последнее замечание: ${esc(task.lastError)}</div>`:'')
-      +`<div class="batch-review-actions">${actions.join('')}<span class="small-muted">Письма появляются в очереди пачками и отправляются по расписанию из выбранного ящика.</span></div></div>`;
+      +`<div class="batch-review-actions">${actions.join('')}<span class="small-muted">Сгенерированные письма сразу ставятся в расписание выбранного ящика — с его темпом и лимитом задачи.</span></div></div>`;
   }).join('');
   list.querySelectorAll('[data-mailing-op]').forEach(button=>button.addEventListener('click',()=>mailingOp(button.dataset.mailingId,button.dataset.mailingOp)));
   const active=mailingTasks.filter(task=>task.status==='generating').length;
@@ -2897,6 +2921,104 @@ async function mailingOp(id,op){
     await Promise.all([refreshMailing(),refreshQueue()]);
   } catch(e) {
     showToast(e.message||'Не удалось выполнить действие.','error');
+  }
+}
+function syncMailingSelection(){
+  const el=$('mailingSelectedCount');
+  if(el)el.textContent=`Выбрано записей: ${selectedIds.size.toLocaleString('ru-RU')}`;
+}
+function mailingAccountById(id){return mailingAccounts.find(account=>account.id===id)||null;}
+function renderMailingAccountJobs(){
+  const box=$('mailingAccountJobs'),select=$('mailingAccountSelect');
+  if(!box||!select)return;
+  const account=mailingAccountById(select.value);
+  const rateInput=$('mailingRateInput'),dailyInput=$('mailingDailyInput');
+  if(!account){
+    box.innerHTML='<span class="small-muted">Ящики не загружены. Обновите страницу или откройте настройки SMTP.</span>';
+    return;
+  }
+  if(rateInput)rateInput.placeholder=`По ящику (${account.lettersPerMinute} писем/мин)`;
+  if(dailyInput)dailyInput.placeholder=account.dailyCap?`По ящику (${account.dailyCap} писем/день)`:'По ящику (без дневного лимита)';
+  const jobs=account.jobs||{},queue=jobs.queue||{};
+  const settingsLine=`Темп ящика: ${Number(account.lettersPerMinute||1)} писем/мин${account.limitCustom?' (индивидуальный для этого ящика)':''} · дневной лимит ящика: ${Number(account.dailyCap||0)?`${Number(account.dailyCap)} писем`:'без ограничения'} · отправлено сегодня: ${Number(account.sentToday||0)} · окно отправки ${esc(account.windowStart||'09:00')}–${esc(account.windowEnd||'18:00')}${account.weekdaysOnly?' · только по рабочим дням':''}`;
+  const lines=[];
+  (jobs.tasks||[]).forEach(task=>{
+    const m=task.metrics||{};
+    const [label]=mailingStatus(task);
+    const rate=Number(task.ratePerMinute||0)?`${Number(task.ratePerMinute)} писем/мин`:'темп по ящику';
+    const daily=Number(task.dailyLimit||0)?`дневной лимит задачи ${Number(task.dailyLimit)}`:'дневной лимит по ящику';
+    lines.push(`<li><b>${esc(task.name||'Задача рассылки')}</b> — ${esc(label)}: всего ${Number(task.plannedCount||0)}, готово ${Number(m.ready||0)}, отправлено ${Number(m.sent||0)}, ещё генерировать ${Number(m.unresolved||0)}; ${esc(rate)}, ${esc(daily)}</li>`);
+  });
+  (jobs.batches||[]).forEach(batch=>{
+    lines.push(`<li>Пачка «${esc(batch.name||'Без названия')}» (${esc(batch.status||'—')}): писем к отправке — ${Number(batch.pending||0)} из ${Number(batch.itemCount||0)}</li>`);
+  });
+  const pendingLetters=Number(jobs.pendingLetters||0),pendingGeneration=Number(jobs.pendingGeneration||0);
+  if(!lines.length&&!pendingLetters&&!pendingGeneration){
+    box.innerHTML=`<b>Ящик «${esc(account.label||account.id)}»${account.fromEmail?` (${esc(account.fromEmail)})`:''} сейчас ничего не отправляет.</b><div class="small-muted" style="margin-top:4px">${settingsLine}</div>`;
+    return;
+  }
+  const queueLine=`В очереди этого ящика: в расписании ${Number(queue.scheduled||0)}, без расписания ${Number(queue.queued||0)}${Number(queue.paused||0)?`, на паузе ${Number(queue.paused)}`:''}; ещё не сгенерировано по его задачам: ${pendingGeneration}.`;
+  box.innerHTML=`<b>Ящик «${esc(account.label||account.id)}»${account.fromEmail?` (${esc(account.fromEmail)})`:''} уже выполняет:</b>`
+    +(lines.length?`<ul>${lines.join('')}</ul>`:'<div class="small-muted" style="margin-top:4px">Задач рассылки и пачек у этого ящика нет.</div>')
+    +`<div>${esc(queueLine)}</div><div class="small-muted" style="margin-top:4px">${settingsLine}</div>`;
+}
+function renderMailingAccountOptions(){
+  const select=$('mailingAccountSelect');
+  if(!select)return;
+  const current=select.value;
+  select.innerHTML=mailingAccounts.map(account=>`<option value="${esc(account.id)}">${esc(account.label||account.id)}${account.fromEmail?` — ${esc(account.fromEmail)}`:''}</option>`).join('');
+  const wanted=mailingAccountById(current)?current:(mailingAccountById(mailingDefaultAccountId)?mailingDefaultAccountId:(mailingAccounts[0]?.id||''));
+  if(wanted)select.value=wanted;
+  renderMailingAccountJobs();
+}
+async function refreshMailingAccounts(force){
+  if(mailingAccounts.length&&!force){renderMailingAccountJobs();return;}
+  const response=await fetch('?action=mailing_accounts',{cache:'no-store'});
+  const payload=await response.json();
+  if(!response.ok||!payload.ok)throw new Error(payload.error||'Не удалось загрузить SMTP-ящики.');
+  mailingAccounts=payload.accounts||[];
+  mailingDefaultAccountId=payload.defaultId||'';
+  renderMailingAccountOptions();
+}
+function openMailingForm(){
+  syncMailingSelection();
+  refreshMailingAccounts(true).catch(e=>{const box=$('mailingAccountJobs');if(box)box.textContent=e.message||'Не удалось загрузить ящики.';});
+  const form=$('mailingCreateForm');
+  if(form)form.scrollIntoView({behavior:'smooth',block:'start'});
+  setTimeout(()=>$('mailingAccountSelect')?.focus(),400);
+}
+async function createMailingTask(){
+  syncMailingSelection();
+  if(!selectedIds.size){showToast('Отметьте хотя бы одну запись — задача запоминает текущий отбор.','error');return;}
+  if(templateMode==='upload'||templateId==='__upload__'||!templateId){
+    showToast('Задача рассылки работает с шаблоном из библиотеки. Сохраните загруженный DOCX в библиотеку шаблонов, выберите его и создайте задачу.','error');
+    return;
+  }
+  const accountId=$('mailingAccountSelect')?.value||'';
+  if(!accountId){showToast('Выберите SMTP-ящик отправителя.','error');return;}
+  const account=mailingAccountById(accountId);
+  const fd=new FormData();
+  fd.append('selected_ids',JSON.stringify([...selectedIds]));
+  fd.append('overrides',JSON.stringify(overrides));
+  fd.append('excluded_fields',JSON.stringify(templateInfo.excluded||[]));
+  fd.append('template_id',templateId);
+  fd.append('name',($('mailingTaskName')?.value||'').trim());
+  fd.append('smtp_account_id',accountId);
+  fd.append('rate_per_minute',($('mailingRateInput')?.value||'0'));
+  fd.append('daily_limit',($('mailingDailyInput')?.value||'0'));
+  const btn=$('mailingCreateSubmit'),oldText=btn?btn.textContent:'';
+  if(btn){btn.disabled=true;btn.textContent='Создаём задачу…';}
+  try {
+    const payload=await requestJson('?action=mailing_create',{method:'POST',headers:csrfHeaders(),body:fd},120000);
+    const task=payload.task||{};
+    showToast(`Задача «${task.name||'Рассылка'}» создана: ящик ${account?(account.label||account.id):accountId}. Документы генерируются в фоне и сразу ставятся в расписание.`,'success');
+    const nameInput=$('mailingTaskName');if(nameInput)nameInput.value='';
+    await Promise.all([refreshMailing(),refreshMailingAccounts(true),refreshQueue()]);
+    $('mailingList')?.scrollIntoView({behavior:'smooth',block:'start'});
+  } catch(e) {
+    showToast(e.message||'Не удалось создать задачу рассылки.','error');
+  } finally {
+    if(btn){btn.disabled=false;btn.textContent=oldText||'Создать задачу';}
   }
 }
 function currentQueueItem() { return queueItems.find(item=>item.id===activeQueueItemId)||null; }
@@ -3827,6 +3949,7 @@ async function init() {
     try { await loadDadataSettings(); } catch(e) { $('dadataFeedback').textContent=e.message||'Не удалось загрузить настройки DaData.'; }
     try { await refreshQueue(); } catch(e) { $('queueCount').textContent='Ошибка загрузки'; }
     try { await refreshMailing(); } catch(e) { $('mailingCount').textContent='Ошибка загрузки'; }
+    try { await refreshMailingAccounts(true); syncMailingSelection(); } catch(e) { const box=$('mailingAccountJobs'); if(box)box.textContent=e.message||'Не удалось загрузить ящики.'; }
     const reviewId=new URLSearchParams(location.search).get('review');
     if(reviewId&&queueItems.some(item=>item.id===reviewId))openQueueItem(reviewId);
     updateMapping();
@@ -3886,7 +4009,9 @@ document.addEventListener('keydown',event=>{if(event.key==='Escape')closeFacetPo
 $('prevPage').addEventListener('click',()=>{if(tableState.page>1)loadTablePage(tableState.page-1);});
 $('nextPage').addEventListener('click',()=>{if(tableState.page<tableState.pageCount)loadTablePage(tableState.page+1);});
 $('generateBtn').addEventListener('click',generate);
-$('createMailingBtn').addEventListener('click',createMailingTask);
+$('createMailingBtn').addEventListener('click',openMailingForm);
+$('mailingCreateSubmit').addEventListener('click',createMailingTask);
+$('mailingAccountSelect').addEventListener('change',renderMailingAccountJobs);
 $('refreshMailingBtn').addEventListener('click',refreshMailing);
 $('checkManagersBtn').addEventListener('click',checkSelectedManagers);
 $('cancelManagerCheckBtn').addEventListener('click',()=>{managerCheckCancelRequested=true;$('managerCheckProgressText').textContent='Завершаем текущий пакет DaData; новые запросы больше не запускаются…';});

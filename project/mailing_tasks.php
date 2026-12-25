@@ -16,11 +16,21 @@ declare(strict_types=1);
  *      в очередь. Прогресс виден в интерфейсе.
  *   3. Отправка — прежняя: почтовый cron берёт готовые письма из очереди.
  *
+ * Ящик и лимит выбираются при создании задачи: сгенерированные письма сразу
+ * получают smtpAccountId задачи и статус scheduled, поэтому cron находит их
+ * без пачки-разрезалки. Лимит задачи (писем в минуту и в день; 0 — по ящику)
+ * ограничивает только письма этой задачи внутри общего потока ящика.
+ *
  * Почему не «генерировать в момент отправки»: генерация примерно в 60 раз
  * быстрее отправки при 1 письме в минуту (LibreOffice ~1 с на документ,
  * отправка — 60 с на письмо). Держать LibreOffice в цикле отправки значило бы
  * смешать две разные надёжности: падение конвертации остановило бы отправку
  * уже готовых писем.
+ *
+ * Задачи, созданные до привязки к ящику, хранят пустой smtpAccountId:
+ * сгенерированные письма у них остаются queued (как раньше, через проверку
+ * пачки), а в подсчётах загрузки ящика они относятся к ящику по умолчанию —
+ * именно из него cron их и отправит.
  */
 
 /** Сколько документов генерировать за один тик воркера. */
@@ -100,6 +110,9 @@ function docgenMailingPlan(string $id): array
 function docgenMailingTasks(): array
 {
     $tasks = [];
+    if (!is_dir(docgenMailingDir())) {
+        return $tasks;
+    }
     foreach (scandir(docgenMailingDir()) ?: [] as $id) {
         if (!docgenMailingValidId($id)) {
             continue;
@@ -111,6 +124,180 @@ function docgenMailingTasks(): array
     }
     usort($tasks, static fn(array $a, array $b): int => strcmp((string) ($b['createdAt'] ?? ''), (string) ($a['createdAt'] ?? '')));
     return $tasks;
+}
+
+/**
+ * Эффективный SMTP-ящик задачи. У старых задач поле пусто — cron в этом
+ * случае использует основной ящик, и подсчёты загрузки должны считать так же.
+ */
+function docgenMailingTaskAccountId(array $task): string
+{
+    $id = trim((string) ($task['smtpAccountId'] ?? ''));
+    if (preg_match('/^[A-Za-z0-9_-]{1,80}$/', $id) === 1) {
+        return $id;
+    }
+    return (string) docgenSmtpAccountStore()['defaultId'];
+}
+
+/** Темп задачи: 0 — по ящику, иначе 1–6 писем в минуту (потолок Mail.ru). */
+function docgenMailingNormalizeRatePerMinute(mixed $raw): int
+{
+    $value = (int) $raw;
+    return $value <= 0 ? 0 : docgenClampPerMinute($value);
+}
+
+/**
+ * Ящик из запроса на создание задачи. Пустое значение означает основной
+ * ящик: привязка обязательна, но выбирать специально ничего не нужно,
+ * если рассылка идёт из основного.
+ */
+function docgenMailingBoundAccount(array $request): array
+{
+    $store = docgenSmtpAccountStore();
+    $wanted = trim((string) ($request['smtpAccountId'] ?? ''));
+    if ($wanted === '') {
+        $wanted = (string) $store['defaultId'];
+    }
+    foreach ($store['accounts'] as $account) {
+        if ((string) $account['id'] === $wanted) {
+            return $account;
+        }
+    }
+    throw new InvalidArgumentException('Выберите SMTP-ящик из списка: задача рассылки отправляется из выбранного ящика.');
+}
+
+/**
+ * Сколько писем каждой задачи уже отправлено за последнюю минуту и сегодня.
+ * Чистая функция по списку очереди: её зовёт и cron (перед выборкой писем),
+ * и проверки. sentAt отсутствует у неотправленных — они не считаются.
+ */
+function docgenMailingTaskAllowances(array $items, ?int $nowTimestamp = null): array
+{
+    $now = $nowTimestamp ?? time();
+    $today = date('Y-m-d', $now);
+    $allowances = [];
+    foreach ($items as $item) {
+        $taskId = trim((string) ($item['mailingTaskId'] ?? ''));
+        if ($taskId === '' || ($item['status'] ?? '') !== 'sent') {
+            continue;
+        }
+        $sentAt = strtotime((string) ($item['sentAt'] ?? ''));
+        if ($sentAt === false) {
+            continue;
+        }
+        $allowances[$taskId] ??= ['sentLastMinute' => 0, 'sentToday' => 0];
+        if ($sentAt > $now - 60) {
+            $allowances[$taskId]['sentLastMinute']++;
+        }
+        if (date('Y-m-d', $sentAt) === $today) {
+            $allowances[$taskId]['sentToday']++;
+        }
+    }
+    return $allowances;
+}
+
+/**
+ * Что уже выполняет выбранный ящик: задачи рассылки, привязанные к нему,
+ * пачки в расписании/ручной очереди и письма в очереди по статусам.
+ * Оператор видит это прямо при создании задачи и может выбрать другой ящик.
+ */
+function docgenMailingAccountJobs(string $accountId): array
+{
+    $accountId = trim($accountId);
+    $store = docgenSmtpAccountStore();
+    if (!in_array($accountId, array_column($store['accounts'], 'id'), true)) {
+        throw new InvalidArgumentException('Выберите SMTP-ящик из списка.');
+    }
+    $tasks = [];
+    $pendingGeneration = 0;
+    foreach (docgenMailingTasks() as $task) {
+        if (docgenMailingTaskAccountId($task) !== $accountId) {
+            continue;
+        }
+        $metrics = docgenMailingMetrics((string) $task['id']);
+        $pendingGeneration += (int) ($metrics['unresolved'] ?? 0);
+        $tasks[] = [
+            'id' => (string) $task['id'],
+            'name' => (string) ($task['name'] ?? ''),
+            'status' => (string) ($task['status'] ?? ''),
+            'plannedCount' => (int) ($task['plannedCount'] ?? 0),
+            'generatedCount' => (int) ($task['generatedCount'] ?? 0),
+            'errorCount' => (int) ($task['errorCount'] ?? 0),
+            'ratePerMinute' => (int) ($task['ratePerMinute'] ?? 0),
+            'dailyLimit' => (int) ($task['dailyLimit'] ?? 0),
+            'createdAt' => (string) ($task['createdAt'] ?? ''),
+            'metrics' => $metrics,
+        ];
+    }
+    $queue = ['queued' => 0, 'scheduled' => 0, 'paused' => 0, 'sending' => 0, 'sentToday' => 0];
+    $batchPending = [];
+    $today = date('Y-m-d');
+    foreach (docgenQueueList() as $item) {
+        if (docgenCronItemAccountId($item) !== $accountId) {
+            continue;
+        }
+        $status = (string) ($item['status'] ?? '');
+        if (array_key_exists($status, $queue)) {
+            $queue[$status]++;
+        }
+        if ($status === 'sent') {
+            $sentAt = strtotime((string) ($item['sentAt'] ?? ''));
+            if ($sentAt !== false && date('Y-m-d', $sentAt) === $today) {
+                $queue['sentToday']++;
+            }
+        }
+        $batchId = (string) ($item['batchId'] ?? '');
+        if ($batchId !== '' && in_array($status, ['queued', 'scheduled', 'paused', 'sending'], true)) {
+            $batchPending[$batchId] = ($batchPending[$batchId] ?? 0) + 1;
+        }
+    }
+    $batches = [];
+    foreach ($batchPending as $batchId => $pending) {
+        $meta = docgenBatchMeta($batchId);
+        $batches[] = [
+            'id' => $batchId,
+            'name' => (string) ($meta['name'] ?? ''),
+            'status' => (string) ($meta['status'] ?? ''),
+            'mode' => (string) ($meta['mode'] ?? ''),
+            'pending' => $pending,
+            'itemCount' => (int) ($meta['itemCount'] ?? $pending),
+        ];
+    }
+    return [
+        'accountId' => $accountId,
+        'tasks' => $tasks,
+        'batches' => $batches,
+        'queue' => $queue,
+        'pendingLetters' => $queue['queued'] + $queue['scheduled'] + $queue['paused'] + $queue['sending'],
+        'pendingGeneration' => $pendingGeneration,
+        'sentToday' => docgenCronSentToday($accountId),
+    ];
+}
+
+/**
+ * Ящики с настройками отправки и загрузкой — для формы создания задачи.
+ * Отдельный список нужен, потому что форма рассылки выбирает отправителя,
+ * а не редактирует настройки SMTP.
+ */
+function docgenMailingAccountsPayload(): array
+{
+    $settings = docgenMailingSettings();
+    $store = docgenSmtpAccountStore();
+    $accounts = [];
+    foreach ($store['accounts'] as $account) {
+        $id = (string) $account['id'];
+        $accounts[] = array_merge(docgenSmtpAccountPublic($account), [
+            'lettersPerMinute' => docgenCronAccountLimit($id, $settings),
+            'limitCustom' => array_key_exists($id, (array) ($settings['accountLimits'] ?? [])),
+            'dailyCap' => (int) ($settings['dailyCap'] ?? 0),
+            'sentToday' => docgenCronSentToday($id),
+            'windowStart' => (string) $settings['windowStart'],
+            'windowEnd' => (string) $settings['windowEnd'],
+            'weekdaysOnly' => !empty($settings['weekdaysOnly']),
+            'jobs' => docgenMailingAccountJobs($id),
+        ]);
+    }
+    return ['ok' => true, 'accounts' => $accounts, 'defaultId' => (string) $store['defaultId']];
 }
 
 /** Счётчики писем задачи по статусам очереди. */
@@ -160,12 +347,22 @@ function docgenMailingCreate(array $request): array
     if (empty($info['fields'])) {
         throw new InvalidArgumentException('В шаблоне не найдены коды полей.');
     }
+    // Ящик и лимиты фиксируются в момент создания: письмо задачи сгенерируется
+    // уже с отправителем, и оператор видит загрузку ящика до запуска.
+    $account = docgenMailingBoundAccount($request);
+    $ratePerMinute = docgenMailingNormalizeRatePerMinute($request['ratePerMinute'] ?? 0);
+    $dailyLimit = docgenClampDailyCap((int) ($request['dailyLimit'] ?? 0));
     $id = bin2hex(random_bytes(16));
     $task = [
         'id' => $id,
         'name' => mb_substr(trim((string) ($request['name'] ?? '')), 0, 160, 'UTF-8'),
         'templateId' => $templateId,
         'templateName' => (string) ($template['name'] ?? ''),
+        'smtpAccountId' => (string) $account['id'],
+        'smtpAccountLabel' => (string) ($account['label'] ?? ''),
+        'smtpAccountFromEmail' => (string) ($account['fromEmail'] ?? ''),
+        'ratePerMinute' => $ratePerMinute,
+        'dailyLimit' => $dailyLimit,
         'excludedFields' => array_values(array_map('strval', (array) ($request['excludedFields'] ?? []))),
         'letter' => (array) ($request['letter'] ?? []),
         'plannedCount' => count($ids),
@@ -186,6 +383,9 @@ function docgenMailingCreate(array $request): array
     docgenMailingSavePlan($id, [
         'ids' => $ids,
         'overrides' => (array) ($request['overrides'] ?? []),
+        'smtpAccountId' => (string) $account['id'],
+        'ratePerMinute' => $ratePerMinute,
+        'dailyLimit' => $dailyLimit,
     ]);
     return $task;
 }
@@ -310,10 +510,19 @@ function docgenMailingGenerateLocked(array $task, int $chunkSize, int $budgetSec
             try {
                 $queued = docgenQueueLetter($item, $template, $letter, $letterTemplateId, $pdfPath, '');
                 // Связываем письмо с задачей: по этому полю считаются
-                // прогресс и «сколько осталось отправить».
+                // прогресс и «сколько осталось отправить». Ящик берём из
+                // задачи, а не из формы: задача создана уже с отправителем.
                 $meta = docgenReadQueueItem((string) $queued['id']);
                 $meta['mailingTaskId'] = $id;
                 $meta['templateName'] = (string) ($task['templateName'] ?? '');
+                $meta['smtpAccountId'] = docgenMailingTaskAccountId($task);
+                $meta['smtpAccountLabel'] = (string) ($task['smtpAccountLabel'] ?? docgenSmtpAccount($meta['smtpAccountId'])['label'] ?? '');
+                if (trim((string) ($task['smtpAccountId'] ?? '')) !== '') {
+                    // Привязанная задача отправляет без промежуточной проверки
+                    // пачки: cron находит такие письма по mailingTaskId.
+                    // Старые непривязанные задачи остаются в queued, как раньше.
+                    $meta['status'] = 'scheduled';
+                }
                 docgenSaveQueueItem($meta);
                 $generated++;
             } catch (Throwable $e) {
@@ -414,6 +623,32 @@ function docgenMailingTaskAction(): never
 }
 
 /**
+ * GET ?action=mailing_accounts — ящики с загрузкой для формы создания задачи.
+ * С параметром account_id отдаётся только выбранный ящик.
+ */
+function docgenMailingAccountsAction(): never
+{
+    $accountId = trim((string) ($_GET['account_id'] ?? ''));
+    if ($accountId !== '') {
+        try {
+            $jobs = docgenMailingAccountJobs($accountId);
+        } catch (InvalidArgumentException $e) {
+            sendJson(['ok' => false, 'error' => $e->getMessage()], 422);
+        }
+        $store = docgenSmtpAccountStore();
+        $account = null;
+        foreach ($store['accounts'] as $candidate) {
+            if ((string) $candidate['id'] === $accountId) {
+                $account = $candidate;
+                break;
+            }
+        }
+        sendJson(['ok' => true, 'account' => $account ? docgenSmtpAccountPublic($account) : null, 'jobs' => $jobs]);
+    }
+    sendJson(docgenMailingAccountsPayload());
+}
+
+/**
  * POST ?action=mailing_create — план рассылки без генерации.
  * Принимает те же поля, что и разовая генерация, поэтому интерфейс может
  * использовать уже выбранные записи, шаблон и оформление письма.
@@ -428,6 +663,9 @@ function docgenMailingCreateAction(): never
             'overrides' => json_decode((string) ($_POST['overrides'] ?? '{}'), true),
             'excludedFields' => json_decode((string) ($_POST['excluded_fields'] ?? '[]'), true),
             'letter' => json_decode((string) ($_POST['letter'] ?? '{}'), true),
+            'smtpAccountId' => (string) ($_POST['smtp_account_id'] ?? ''),
+            'ratePerMinute' => $_POST['rate_per_minute'] ?? '',
+            'dailyLimit' => $_POST['daily_limit'] ?? '',
         ];
         if (!is_array($request['overrides'])) {
             $request['overrides'] = [];

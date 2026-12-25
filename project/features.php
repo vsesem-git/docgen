@@ -4804,7 +4804,10 @@ function docgenCronRecoverStale(?string $accountId): void
             continue;
         }
         $batch = $batchById[(string) ($item['batchId'] ?? '')] ?? [];
-        if (!in_array(($batch['status'] ?? ''), ['scheduled', 'sending'], true)) {
+        // Письма задач рассылки не принадлежат пачкам: их готовность к отправке
+        // определяет сама задача, а не статус пачки.
+        $isMailingLetter = preg_match('/^[a-f0-9]{32}$/', (string) ($item['mailingTaskId'] ?? '')) === 1;
+        if (!in_array(($batch['status'] ?? ''), ['scheduled', 'sending'], true) && !$isMailingLetter) {
             continue;
         }
         $started = strtotime((string) ($item['sendStartedAt'] ?? ''));
@@ -4833,7 +4836,10 @@ function docgenCronDueItems(?string $accountId): array
             continue;
         }
         $batch = $batchById[(string) ($item['batchId'] ?? '')] ?? [];
-        if (in_array(($batch['status'] ?? ''), ['scheduled', 'sending'], true)) {
+        // Письма привязанной задачи рассылки идут в расписании без пачки:
+        // задача создана уже с ящиком, поэтому отдельная проверка пачки не нужна.
+        $isMailingLetter = preg_match('/^[a-f0-9]{32}$/', (string) ($item['mailingTaskId'] ?? '')) === 1;
+        if (in_array(($batch['status'] ?? ''), ['scheduled', 'sending'], true) || $isMailingLetter) {
             $due[] = $item;
         }
     }
@@ -5066,9 +5072,66 @@ function docgenCronSendAccount(string $accountId): array
             }
             $limit = min($limit, $dailyCap - $alreadySent);
         }
-        $due = array_slice(docgenCronDueItems($accountId), 0, $limit);
-        if (!$due) {
+        $accountDue = docgenCronDueItems($accountId);
+        if (!$accountDue) {
             $result['reason'] = 'no_due';
+            return $result;
+        }
+        // Лимиты отдельных задач рассылки: внутри общего потока ящика задача
+        // не может превысить собственные письма в минуту и в день. Ручная
+        // отправка одного письма лимитами задачи не ограничивается.
+        $taskLimits = [];
+        $taskSentMinute = [];
+        $taskSentToday = [];
+        $taskSelectedMinute = [];
+        $taskSelectedToday = [];
+        if (function_exists('docgenMailingTaskAllowances') && function_exists('docgenMailingTask')) {
+            $allowances = docgenMailingTaskAllowances(docgenQueueList());
+            foreach ($accountDue as $candidate) {
+                $candidateTaskId = trim((string) ($candidate['mailingTaskId'] ?? ''));
+                if ($candidateTaskId === '' || isset($taskLimits[$candidateTaskId])) {
+                    continue;
+                }
+                $candidateTask = docgenMailingTask($candidateTaskId);
+                if (!$candidateTask) {
+                    continue;
+                }
+                $taskLimits[$candidateTaskId] = [
+                    'rate' => (int) ($candidateTask['ratePerMinute'] ?? 0),
+                    'daily' => (int) ($candidateTask['dailyLimit'] ?? 0),
+                ];
+                $taskSentMinute[$candidateTaskId] = (int) ($allowances[$candidateTaskId]['sentLastMinute'] ?? 0);
+                $taskSentToday[$candidateTaskId] = (int) ($allowances[$candidateTaskId]['sentToday'] ?? 0);
+                $taskSelectedMinute[$candidateTaskId] = 0;
+                $taskSelectedToday[$candidateTaskId] = 0;
+            }
+        }
+        $due = [];
+        $taskLimited = 0;
+        foreach ($accountDue as $candidate) {
+            if (count($due) >= $limit) {
+                break;
+            }
+            $candidateTaskId = trim((string) ($candidate['mailingTaskId'] ?? ''));
+            if ($candidateTaskId !== '' && isset($taskLimits[$candidateTaskId])) {
+                $taskLimit = $taskLimits[$candidateTaskId];
+                if ($taskLimit['rate'] > 0 && $taskSentMinute[$candidateTaskId] + $taskSelectedMinute[$candidateTaskId] >= $taskLimit['rate']) {
+                    $taskLimited++;
+                    continue;
+                }
+                if ($taskLimit['daily'] > 0 && $taskSentToday[$candidateTaskId] + $taskSelectedToday[$candidateTaskId] >= $taskLimit['daily']) {
+                    $taskLimited++;
+                    continue;
+                }
+                $taskSelectedMinute[$candidateTaskId]++;
+                $taskSelectedToday[$candidateTaskId]++;
+            }
+            $due[] = $candidate;
+        }
+        if (!$due) {
+            $result['reason'] = $taskLimited > 0 ? 'task_limit' : 'no_due';
+            $result['skipped'] = $taskLimited;
+            $result['taskLimited'] = $taskLimited;
             return $result;
         }
         $lastSendAt = docgenCronAccountLastSend($accountId);
@@ -5261,7 +5324,7 @@ function docgenCronSend(?string $accountId = null, bool $spawnWorkers = false): 
 function docgenDispatch(string $action): void
 {
     $postActions = ['save_table_view', 'template_excluded', 'save_template', 'rename_template', 'copy_template', 'replace_template_file', 'delete_template', 'analyze', 'generate', 'save_smtp_settings', 'add_smtp_account', 'delete_smtp_account', 'save_letter_template', 'test_smtp', 'save_dadata_settings', 'check_managers', 'dadata_fetch', 'save_records_bulk', 'update_queue_item', 'send_queue_item', 'mailing_create', 'mailing_action', 'review_batch', 'cancel_batch', 'retry_batch', 'pause_batch', 'resume_batch', 'delete_batch', 'move_batch', 'save_mailing_settings', 'preview_excel_import', 'commit_excel_import', 'export_excel', 'add_table_column', 'add_table_section', 'backup_export', 'backup_preview', 'backup_import'];
-    $getActions = ['templates', 'template_content', 'smtp_settings', 'letter_template', 'mailing_settings', 'dadata_settings', 'queue', 'queue_file', 'download', 'generate_progress', 'records', 'records_ids', 'record', 'table_view', 'mailing_tasks', 'mailing_task'];
+    $getActions = ['templates', 'template_content', 'smtp_settings', 'letter_template', 'mailing_settings', 'dadata_settings', 'queue', 'queue_file', 'download', 'generate_progress', 'records', 'records_ids', 'record', 'table_view', 'mailing_tasks', 'mailing_task', 'mailing_accounts'];
     $method = (string) ($_SERVER['REQUEST_METHOD'] ?? 'GET');
     if (in_array($action, $postActions, true) && $method !== 'POST') {
         sendJson(['ok' => false, 'error' => 'Для этого действия используйте POST.'], 405);
@@ -5274,6 +5337,8 @@ function docgenDispatch(string $action): void
             docgenMailingTasksAction();
         case 'mailing_task':
             docgenMailingTaskAction();
+        case 'mailing_accounts':
+            docgenMailingAccountsAction();
         case 'table_view':
             sendJson(['ok' => true] + docgenTableView());
         case 'save_table_view':
